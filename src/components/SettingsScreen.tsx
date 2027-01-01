@@ -37,10 +37,13 @@ interface SettingsScreenProps {
   linkedFileId: string;
   lastSyncedAt: string | null;
   isSyncing: boolean;
+  isDriveConnected: boolean;
+  isReconnectingDrive?: boolean;
   syncError: string | null;
   theme: 'light' | 'dark';
   onToggleTheme: (theme: 'light' | 'dark') => void;
   onSyncNow: () => Promise<void>;
+  onReconnectDrive: () => Promise<void>;
   onSwitchMember: () => void;
   onSwitchFile: () => void;
   onSignOut: () => Promise<void>;
@@ -63,10 +66,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   linkedFileId,
   lastSyncedAt,
   isSyncing,
+  isDriveConnected,
+  isReconnectingDrive = false,
   syncError,
   theme,
   onToggleTheme,
   onSyncNow,
+  onReconnectDrive,
   onSwitchMember,
   onSwitchFile,
   onSignOut,
@@ -235,20 +241,36 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               Google Drive Sync
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {lastSyncedAt
+              {!isDriveConnected
+                ? lastSyncedAt
+                  ? `Session paused · last synced ${new Date(lastSyncedAt).toLocaleString()}`
+                  : 'Session paused · reconnect Google Drive to sync'
+                : lastSyncedAt
                 ? `Last synced ${new Date(lastSyncedAt).toLocaleString()}`
-                : 'Live direct sync (no local cache)'}
+                : 'Direct Google Drive sync'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onSyncNow}
-            disabled={isSyncing}
-            className="min-h-[44px] px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-2 transition disabled:opacity-60 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>{isSyncing ? 'Syncing…' : 'Sync Now'}</span>
-          </button>
+          {isDriveConnected ? (
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={isSyncing}
+              className="min-h-[44px] px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-2 transition disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Syncing…' : 'Sync Now'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onReconnectDrive}
+              disabled={isReconnectingDrive}
+              className="min-h-[44px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-2 transition disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${isReconnectingDrive ? 'animate-spin' : ''}`} />
+              <span>{isReconnectingDrive ? 'Reconnecting…' : 'Reconnect Drive'}</span>
+            </button>
+          )}
         </div>
 
         {syncError && (

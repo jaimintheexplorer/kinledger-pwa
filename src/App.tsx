@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CloudOff,
   Home,
   Loader2,
   Plus,
@@ -27,17 +28,22 @@ import {
   GoogleSessionUser,
   clearInMemoryToken,
   getAccessToken,
+  getSavedGoogleUserHint,
   googleSignIn,
   googleSignOut,
   initAuth,
+  restorePersistedSession,
+  trySilentTokenRenewal,
 } from './services/googleAuth';
 import {
   DriveApiError,
   bootstrapDriveFileIdFromUrl,
   clearLinkedFileId,
+  clearWorkspaceReadCache,
   createEmptyWorkspaceOnDrive,
   getLastSyncedAt,
   grantDriveEditorAccess,
+  loadWorkspaceReadCache,
   pullWorkspaceFromDrive,
   pushWorkspaceWithMerge,
   saveLinkedFileId,
@@ -90,33 +96,83 @@ export default function App() {
     setTheme(next);
   };
 
-  // Automatic fileId linking from URL hash/query on launch
-  const [autoLinkedFromUrl, setAutoLinkedFromUrl] = useState(false);
-  const [linkedFileId, setLinkedFileId] = useState<string | null>(() => {
+  // Bootstrap persisted fileId, read-cache snapshot, and Google session synchronously so
+  // returning users open straight into the dashboard without a sign-in wall.
+  const initialBootstrapRef = useRef<{
+    hadUrlFileId: boolean;
+    fileId: string | null;
+    cachedLoaded: ReturnType<typeof loadWorkspaceReadCache>;
+    rememberedMember: HouseholdMember | null;
+    persistedAuth: ReturnType<typeof restorePersistedSession>;
+    savedHint: GoogleSessionUser | null;
+  } | null>(null);
+
+  if (initialBootstrapRef.current === null) {
     const hadUrlFileId =
       typeof window !== 'undefined' &&
       (/[?#&](?:fileId|fileid)=/i.test(window.location.hash) ||
         /[?&](?:fileId|fileid)=/i.test(window.location.search));
-    const resolved = bootstrapDriveFileIdFromUrl();
-    if (hadUrlFileId && resolved) {
-      queueMicrotask(() => setAutoLinkedFromUrl(true));
+    const fileId = bootstrapDriveFileIdFromUrl();
+    const cachedLoaded = loadWorkspaceReadCache(fileId);
+    let rememberedMember: HouseholdMember | null = null;
+    if (cachedLoaded && typeof window !== 'undefined') {
+      const rememberedId = localStorage.getItem(REMEMBERED_MEMBER_KEY);
+      if (rememberedId) {
+        rememberedMember =
+          cachedLoaded.snapshot.members.find(
+            (m) => m.id === rememberedId && m.isActive && m.passwordHash != null
+          ) || null;
+      }
     }
-    return resolved;
-  });
+    const persistedAuth = restorePersistedSession();
+    const savedHint = persistedAuth?.user || getSavedGoogleUserHint();
+    initialBootstrapRef.current = {
+      hadUrlFileId,
+      fileId,
+      cachedLoaded,
+      rememberedMember,
+      persistedAuth,
+      savedHint,
+    };
+  }
 
-  // Google Auth state (access token held strictly in memory)
-  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [googleUser, setGoogleUser] = useState<GoogleSessionUser | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const boot = initialBootstrapRef.current;
+
+  // Automatic fileId linking from URL hash/query on launch
+  const [autoLinkedFromUrl, setAutoLinkedFromUrl] = useState(
+    () => Boolean(boot.hadUrlFileId && boot.fileId)
+  );
+  const [linkedFileId, setLinkedFileId] = useState<string | null>(() => boot.fileId);
+
+  // Google Auth state (persisted for its ~1h valid window + silent renewal when expired)
+  const hasInstantCachedDashboard = Boolean(
+    boot.fileId && boot.cachedLoaded && boot.rememberedMember
+  );
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(
+    () => !boot.persistedAuth && !hasInstantCachedDashboard && Boolean(boot.savedHint?.email)
+  );
+  const [isRenewingDrive, setIsRenewingDrive] = useState<boolean>(
+    () => !boot.persistedAuth && Boolean(boot.savedHint?.email)
+  );
+  const [googleUser, setGoogleUser] = useState<GoogleSessionUser | null>(() => boot.savedHint);
+  const [accessToken, setAccessToken] = useState<string | null>(
+    () => boot.persistedAuth?.accessToken ?? null
+  );
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
-  // Workspace & Member session state (zero localStorage ledger caching)
-  const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
-  const [schemaWarnings, setSchemaWarnings] = useState<string[]>([]);
+  // Workspace & Member session state (localStorage used strictly as read cache for instant open)
+  const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(
+    () => boot.cachedLoaded?.snapshot ?? null
+  );
+  const [schemaWarnings, setSchemaWarnings] = useState<string[]>(
+    () => boot.cachedLoaded?.warnings ?? []
+  );
   const [warningsDismissed, setWarningsDismissed] = useState(false);
   const [isLoadingFile, setIsLoadingFile] = useState(false);
-  const [activeMember, setActiveMember] = useState<HouseholdMember | null>(null);
+  const [activeMember, setActiveMember] = useState<HouseholdMember | null>(
+    () => boot.rememberedMember
+  );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => getLastSyncedAt());
   const [isSyncing, setIsSyncing] = useState(false);
   const [justSynced, setJustSynced] = useState(false);
@@ -148,18 +204,20 @@ export default function App() {
     }
   }, [workspace, hasLocalThemeOverride]);
 
-  // Initialize Google auth state listener
+  // Restore valid persisted token or attempt silent renewal in the background
   useEffect(() => {
     const unsub = initAuth(
       (user, token) => {
         setGoogleUser(user);
         setAccessToken(token);
         setIsCheckingAuth(false);
+        setIsRenewingDrive(false);
       },
-      () => {
-        setGoogleUser(null);
+      (savedHint) => {
+        setGoogleUser(savedHint);
         setAccessToken(null);
         setIsCheckingAuth(false);
+        setIsRenewingDrive(false);
       }
     );
     return unsub;
@@ -175,10 +233,11 @@ export default function App() {
   const handleAuthExpired = useCallback((message?: string) => {
     clearInMemoryToken();
     setAccessToken(null);
-    setGoogleUser(null);
-    setPendingWrite(null);
-    setPendingShareMember(null);
-    setAuthNotice(message || 'Your Google Drive session expired. Sign in again to continue syncing.');
+    // Preserve googleUser, workspace read cache, and activeMember so the app stays open
+    // with a subtle "Reconnect Google Drive to sync" banner instead of kicking the user out.
+    if (message) {
+      setAuthNotice(message);
+    }
   }, []);
 
   const hydrateMemberSessionIfRemembered = useCallback((data: WorkspaceSnapshot) => {
@@ -192,9 +251,51 @@ export default function App() {
     }
   }, []);
 
+  /**
+   * Obtains a valid Google Drive access token without unnecessary sign-in prompts:
+   * 1. Returns valid persisted/in-memory token immediately if unexpired.
+   * 2. Attempts silent GIS renewal (prompt: '' + login_hint).
+   * 3. Only opens an interactive Google sign-in if allowInteractive is true (user clicked Sync/Reconnect/Save).
+   */
+  const ensureValidDriveToken = useCallback(
+    async (allowInteractive: boolean): Promise<string | null> => {
+      const current = getAccessToken();
+      if (current) {
+        if (accessToken !== current) setAccessToken(current);
+        return current;
+      }
+
+      const hintEmail = googleUser?.email || getSavedGoogleUserHint()?.email;
+      const silent = await trySilentTokenRenewal(hintEmail);
+      if (silent) {
+        setGoogleUser(silent.user);
+        setAccessToken(silent.accessToken);
+        return silent.accessToken;
+      }
+
+      if (allowInteractive) {
+        const result = await googleSignIn(googleUser?.providerMode, {
+          loginHint: hintEmail,
+        });
+        setGoogleUser(result.user);
+        setAccessToken(result.accessToken);
+        return result.accessToken;
+      }
+
+      handleAuthExpired();
+      return null;
+    },
+    [accessToken, googleUser, handleAuthExpired]
+  );
+
   const pullSharedFile = useCallback(
-    async (fileId: string, token: string) => {
-      setIsLoadingFile(true);
+    async (fileId: string, token: string, options?: { background?: boolean }) => {
+      const isBg = Boolean(options?.background);
+      if (isBg) {
+        setIsSyncing(true);
+      } else {
+        setIsLoadingFile(true);
+      }
       setSyncError(null);
       setAuthNotice(null);
       try {
@@ -204,10 +305,27 @@ export default function App() {
         if (loaded.warnings.length > 0) setWarningsDismissed(false);
         setLastSyncedAt(getLastSyncedAt());
         hydrateMemberSessionIfRemembered(loaded.snapshot);
+        if (isBg) {
+          setJustSynced(true);
+          window.setTimeout(() => setJustSynced(false), 2000);
+        }
         return loaded.snapshot;
       } catch (err) {
         if (err instanceof DriveApiError && err.status === 401) {
-          handleAuthExpired(err.message);
+          clearInMemoryToken();
+          const silent = await trySilentTokenRenewal(googleUser?.email);
+          if (silent) {
+            setGoogleUser(silent.user);
+            setAccessToken(silent.accessToken);
+            const retried = await pullWorkspaceFromDrive(fileId, silent.accessToken);
+            setWorkspace(retried.snapshot);
+            setSchemaWarnings(retried.warnings);
+            if (retried.warnings.length > 0) setWarningsDismissed(false);
+            setLastSyncedAt(getLastSyncedAt());
+            hydrateMemberSessionIfRemembered(retried.snapshot);
+            return retried.snapshot;
+          }
+          handleAuthExpired(isBg ? undefined : err.message);
           return null;
         }
         const msg =
@@ -215,53 +333,65 @@ export default function App() {
             ? err.message
             : `Unable to load ${DRIVE_WORKSPACE_FILENAME} from Google Drive.`;
         setSyncError(msg);
-        setAuthNotice(msg);
+        if (!isBg) {
+          setAuthNotice(msg);
+        }
         throw err;
       } finally {
-        setIsLoadingFile(false);
+        if (isBg) {
+          setIsSyncing(false);
+        } else {
+          setIsLoadingFile(false);
+        }
       }
     },
-    [handleAuthExpired, hydrateMemberSessionIfRemembered]
+    [googleUser?.email, handleAuthExpired, hydrateMemberSessionIfRemembered]
   );
 
   const lastAutoPullKeyRef = useRef<string | null>(null);
 
-  // Automatically pull fresh file once per (accessToken, linkedFileId) pair
+  // Automatically pull fresh Drive JSON once per (accessToken, linkedFileId) pair
+  // (runs silently in background when cached dashboard is already visible)
   useEffect(() => {
     if (!accessToken || !linkedFileId) {
       lastAutoPullKeyRef.current = null;
       return;
     }
     const pullKey = `${accessToken.slice(0, 12)}::${linkedFileId}`;
-    if (!workspace && !isLoadingFile && lastAutoPullKeyRef.current !== pullKey) {
+    if (!isLoadingFile && lastAutoPullKeyRef.current !== pullKey) {
       lastAutoPullKeyRef.current = pullKey;
-      pullSharedFile(linkedFileId, accessToken).catch(() => {
-        // Exact HTTP status/message is shown in authNotice
+      pullSharedFile(linkedFileId, accessToken, { background: Boolean(workspace) }).catch(() => {
+        // Exact HTTP status/message is shown in syncError / authNotice
       });
     }
   }, [accessToken, linkedFileId, workspace, isLoadingFile, pullSharedFile]);
 
   const handleRetryLoadFile = async () => {
-    const token = getAccessToken() || accessToken;
-    if (!token || !linkedFileId) {
-      handleAuthExpired();
-      return;
+    if (!linkedFileId) return;
+    try {
+      const token = await ensureValidDriveToken(true);
+      if (!token) return;
+      await pullSharedFile(linkedFileId, token);
+    } catch (err) {
+      setAuthNotice(
+        err instanceof Error
+          ? err.message
+          : `Unable to load ${DRIVE_WORKSPACE_FILENAME} from Google Drive.`
+      );
     }
-    await pullSharedFile(linkedFileId, token).catch(() => {
-      // Exact HTTP status/message is shown in authNotice
-    });
   };
 
   const handleGoogleSignIn = async (mode?: AuthProviderMode) => {
     setIsSigningIn(true);
     setAuthNotice(null);
     try {
-      const result = await googleSignIn(mode);
+      const hintEmail = googleUser?.email || getSavedGoogleUserHint()?.email;
+      const result = await googleSignIn(mode, { loginHint: hintEmail });
       setGoogleUser(result.user);
       setAccessToken(result.accessToken);
       if (linkedFileId) {
         lastAutoPullKeyRef.current = `${result.accessToken.slice(0, 12)}::${linkedFileId}`;
-        await pullSharedFile(linkedFileId, result.accessToken);
+        await pullSharedFile(linkedFileId, result.accessToken, { background: Boolean(workspace) });
       }
     } catch (err) {
       setAuthNotice(
@@ -273,6 +403,30 @@ export default function App() {
       setIsSigningIn(false);
     }
   };
+
+  const handleReconnectDrive = useCallback(async () => {
+    setIsSigningIn(true);
+    setSyncError(null);
+    setAuthNotice(null);
+    try {
+      const token = await ensureValidDriveToken(true);
+      if (token && linkedFileId) {
+        lastAutoPullKeyRef.current = `${token.slice(0, 12)}::${linkedFileId}`;
+        const fresh = await pullSharedFile(linkedFileId, token, { background: Boolean(workspace) });
+        if (fresh) {
+          showToast('Reconnected and synced with Google Drive');
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not reconnect Google Drive. Please try again.';
+      setSyncError(msg);
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [ensureValidDriveToken, linkedFileId, pullSharedFile, workspace, showToast]);
 
   const handleLinkFileId = async (fileId: string) => {
     if (!accessToken) {
@@ -316,25 +470,63 @@ export default function App() {
   }, []);
 
   const handleConfirmDriveAction = async () => {
-    const token = getAccessToken() || accessToken;
-    if (!token || !linkedFileId) {
-      handleAuthExpired();
+    if (!linkedFileId) {
+      setWriteError('No linked Google Drive file found.');
       return;
     }
 
-    if (pendingShareMember) {
-      setIsWritingDrive(true);
-      setWriteError(null);
+    setIsWritingDrive(true);
+    setWriteError(null);
+
+    let token: string | null = null;
+    try {
+      token = await ensureValidDriveToken(true);
+    } catch (err) {
+      setWriteError(
+        err instanceof Error
+          ? err.message
+          : 'Reconnect Google Drive to save your changes.'
+      );
+      setIsWritingDrive(false);
+      return;
+    }
+
+    if (!token) {
+      setWriteError('Your Google Drive session expired. Click Confirm again to reconnect and save.');
+      setIsWritingDrive(false);
+      return;
+    }
+
+    const executeWithRetry = async <T,>(fn: (activeToken: string) => Promise<T>): Promise<T> => {
       try {
-        await grantDriveEditorAccess(linkedFileId, token, pendingShareMember.email);
+        return await fn(token!);
+      } catch (err) {
+        if (err instanceof DriveApiError && err.status === 401) {
+          clearInMemoryToken();
+          const renewed = await trySilentTokenRenewal(googleUser?.email);
+          if (renewed) {
+            setGoogleUser(renewed.user);
+            setAccessToken(renewed.accessToken);
+            return await fn(renewed.accessToken);
+          }
+          handleAuthExpired();
+          throw new Error(
+            'Your Google Drive session expired. Click the button again to reconnect and save.'
+          );
+        }
+        throw err;
+      }
+    };
+
+    if (pendingShareMember) {
+      try {
+        await executeWithRetry((t) =>
+          grantDriveEditorAccess(linkedFileId, t, pendingShareMember.email)
+        );
         const targetEmail = pendingShareMember.email;
         setPendingShareMember(null);
         showToast(`Granted Google Drive editor access to ${targetEmail}`);
       } catch (err) {
-        if (err instanceof DriveApiError && err.status === 401) {
-          handleAuthExpired(err.message);
-          return;
-        }
         setWriteError(
           err instanceof Error ? err.message : 'Failed to grant Google Drive editor access.'
         );
@@ -344,11 +536,15 @@ export default function App() {
       return;
     }
 
-    if (!pendingWrite) return;
-    setIsWritingDrive(true);
-    setWriteError(null);
+    if (!pendingWrite) {
+      setIsWritingDrive(false);
+      return;
+    }
+
     try {
-      const mergedLoaded = await pushWorkspaceWithMerge(linkedFileId, token, pendingWrite.mutate);
+      const mergedLoaded = await executeWithRetry((t) =>
+        pushWorkspaceWithMerge(linkedFileId, t, pendingWrite.mutate)
+      );
       setWorkspace(mergedLoaded.snapshot);
       setSchemaWarnings(mergedLoaded.warnings);
       setLastSyncedAt(getLastSyncedAt());
@@ -362,10 +558,6 @@ export default function App() {
       setPendingWrite(null);
       callback?.(mergedLoaded.snapshot);
     } catch (err) {
-      if (err instanceof DriveApiError && err.status === 401) {
-        handleAuthExpired(err.message);
-        return;
-      }
       setWriteError(err instanceof Error ? err.message : 'Failed to write changes to Google Drive.');
     } finally {
       setIsWritingDrive(false);
@@ -446,50 +638,71 @@ export default function App() {
     setActiveMember(member);
   };
 
-  const handleManualSync = useCallback(async () => {
-    const token = getAccessToken() || accessToken;
-    if (!token || !linkedFileId) {
-      handleAuthExpired();
-      return;
-    }
-    setIsSyncing(true);
-    setSyncError(null);
-    try {
-      const fresh = await pullWorkspaceFromDrive(linkedFileId, token);
-      setWorkspace(fresh.snapshot);
-      setSchemaWarnings(fresh.warnings);
-      if (fresh.warnings.length > 0) setWarningsDismissed(false);
-      setLastSyncedAt(getLastSyncedAt());
-      setJustSynced(true);
-      window.setTimeout(() => setJustSynced(false), 2000);
-      if (activeMember) {
-        const refreshed = fresh.snapshot.members.find((m) => m.id === activeMember.id);
-        if (refreshed) setActiveMember(refreshed);
+  const syncWithDrive = useCallback(
+    async (allowInteractive: boolean) => {
+      if (!linkedFileId) return;
+      setIsSyncing(true);
+      setSyncError(null);
+      try {
+        const token = await ensureValidDriveToken(allowInteractive);
+        if (!token) {
+          return;
+        }
+        let fresh;
+        try {
+          fresh = await pullWorkspaceFromDrive(linkedFileId, token);
+        } catch (err) {
+          if (err instanceof DriveApiError && err.status === 401) {
+            clearInMemoryToken();
+            const renewed = await trySilentTokenRenewal(googleUser?.email);
+            if (renewed) {
+              setGoogleUser(renewed.user);
+              setAccessToken(renewed.accessToken);
+              fresh = await pullWorkspaceFromDrive(linkedFileId, renewed.accessToken);
+            } else {
+              handleAuthExpired();
+              return;
+            }
+          } else {
+            throw err;
+          }
+        }
+        setWorkspace(fresh.snapshot);
+        setSchemaWarnings(fresh.warnings);
+        if (fresh.warnings.length > 0) setWarningsDismissed(false);
+        setLastSyncedAt(getLastSyncedAt());
+        setJustSynced(true);
+        window.setTimeout(() => setJustSynced(false), 2000);
+        if (activeMember) {
+          const refreshed = fresh.snapshot.members.find((m) => m.id === activeMember.id);
+          if (refreshed) setActiveMember(refreshed);
+        }
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'Manual sync failed.');
+      } finally {
+        setIsSyncing(false);
       }
-    } catch (err) {
-      if (err instanceof DriveApiError && err.status === 401) {
-        handleAuthExpired(err.message);
-        return;
-      }
-      setSyncError(err instanceof Error ? err.message : 'Manual sync failed.');
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [accessToken, linkedFileId, activeMember, handleAuthExpired]);
+    },
+    [linkedFileId, ensureValidDriveToken, googleUser?.email, activeMember, handleAuthExpired]
+  );
 
-  // Force a fresh Google Drive read on tab visibilitychange AND window focus (throttled 3s)
+  const handleManualSync = useCallback(() => syncWithDrive(true), [syncWithDrive]);
+
+  // Force a fresh Google Drive read on tab visibilitychange AND window focus (throttled 3s).
+  // Uses non-interactive silent check so expired tokens never trigger unexpected popups on tab switch.
   useEffect(() => {
-    if (!accessToken || !linkedFileId || !workspace || !activeMember) return;
+    if (!linkedFileId || !workspace || !activeMember) return;
 
     const triggerFreshPull = () => {
       if (document.visibilityState === 'hidden') return;
       if (isSyncing || isWritingDrive || pendingWrite || pendingShareMember || showExpenseForm) {
         return;
       }
+      if (!getAccessToken() && !accessToken) return;
       const now = Date.now();
       if (now - lastFocusSyncRef.current < 3000) return;
       lastFocusSyncRef.current = now;
-      handleManualSync();
+      syncWithDrive(false);
     };
 
     document.addEventListener('visibilitychange', triggerFreshPull);
@@ -508,7 +721,7 @@ export default function App() {
     pendingWrite,
     pendingShareMember,
     showExpenseForm,
-    handleManualSync,
+    syncWithDrive,
   ]);
 
   const handleSwitchMember = () => {
@@ -528,6 +741,7 @@ export default function App() {
 
   const handleSignOut = async () => {
     await googleSignOut();
+    clearWorkspaceReadCache();
     localStorage.removeItem(REMEMBERED_MEMBER_KEY);
     setGoogleUser(null);
     setAccessToken(null);
@@ -575,15 +789,17 @@ export default function App() {
     );
   }
 
-  // Gate behind Google Drive Auth -> File Linking -> Member Login / First-Login Invite Flow
-  if (!accessToken || !linkedFileId || !workspace || !activeMember) {
-    const stage: 'google_signin' | 'select_file' | 'loading_file' | 'member_login' = !accessToken
-      ? 'google_signin'
-      : !linkedFileId
-      ? 'select_file'
-      : !workspace
-      ? 'loading_file'
-      : 'member_login';
+  // Keep the dashboard open if we have a linked file, read-cached workspace, and active member,
+  // even when the ~1h Google Drive token has expired (a non-blocking reconnect banner is shown instead).
+  if (!linkedFileId || !workspace || !activeMember) {
+    const stage: 'google_signin' | 'select_file' | 'loading_file' | 'member_login' =
+      !accessToken && (!linkedFileId || !workspace)
+        ? 'google_signin'
+        : !linkedFileId
+        ? 'select_file'
+        : !workspace
+        ? 'loading_file'
+        : 'member_login';
 
     return (
       <>
@@ -669,31 +885,49 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Header Sync Button + Desktop Add Expense */}
+          {/* Header Sync / Reconnect Button + Desktop Add Expense */}
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleManualSync}
-              disabled={isSyncing}
-              className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition disabled:opacity-60 ${
-                justSynced
-                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-              aria-label="Sync with Google Drive now"
-              title="Fetch latest kinledger_workspace.json directly from Google Drive"
-            >
-              {justSynced && !isSyncing ? (
-                <Check className="w-3.5 h-3.5 shrink-0" />
-              ) : (
+            {accessToken ? (
+              <button
+                type="button"
+                onClick={handleManualSync}
+                disabled={isSyncing}
+                className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition disabled:opacity-60 ${
+                  justSynced
+                    ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+                aria-label="Sync with Google Drive now"
+                title="Fetch latest kinledger_workspace.json directly from Google Drive"
+              >
+                {justSynced && !isSyncing ? (
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isSyncing ? 'animate-spin text-teal-700 dark:text-teal-400' : ''
+                    }`}
+                  />
+                )}
+                <span>{isSyncing ? 'Syncing…' : justSynced ? 'Synced' : 'Sync'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleReconnectDrive}
+                disabled={isSigningIn || isRenewingDrive}
+                className="min-h-[36px] px-2.5 rounded-xl border border-amber-300/80 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition disabled:opacity-60"
+                aria-label="Reconnect Google Drive to sync"
+                title="Reconnect Google Drive to pull or save latest changes"
+              >
                 <RefreshCw
                   className={`w-3.5 h-3.5 shrink-0 ${
-                    isSyncing ? 'animate-spin text-teal-700 dark:text-teal-400' : ''
+                    isSigningIn || isRenewingDrive ? 'animate-spin' : ''
                   }`}
                 />
-              )}
-              <span>{isSyncing ? 'Syncing…' : justSynced ? 'Synced' : 'Sync'}</span>
-            </button>
+                <span>{isSigningIn || isRenewingDrive ? 'Reconnecting…' : 'Reconnect'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => openAddExpense()}
@@ -705,6 +939,32 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Subtle Non-Blocking Reconnect Banner when Google Drive Token Expires */}
+      {!accessToken && (
+        <div className="bg-amber-50/90 dark:bg-amber-950/40 border-b border-amber-200/80 dark:border-amber-900/70 px-4 py-2">
+          <div className="max-w-5xl mx-auto flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <CloudOff className="w-3.5 h-3.5 shrink-0 text-amber-700 dark:text-amber-400" />
+              <span className="truncate">
+                {isRenewingDrive
+                  ? 'Refreshing Google Drive session…'
+                  : 'Viewing last synced snapshot — Drive session expired.'}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={handleReconnectDrive}
+              disabled={isSigningIn || isRenewingDrive}
+              className="min-h-[32px] px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition disabled:opacity-60"
+            >
+              {isSigningIn || isRenewingDrive
+                ? 'Reconnecting…'
+                : 'Reconnect Google Drive to sync'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Loud Sync Error Banner */}
       {syncError && (
@@ -822,10 +1082,13 @@ export default function App() {
             linkedFileId={linkedFileId}
             lastSyncedAt={lastSyncedAt}
             isSyncing={isSyncing}
+            isDriveConnected={Boolean(accessToken)}
+            isReconnectingDrive={isSigningIn || isRenewingDrive}
             syncError={syncError}
             theme={theme}
             onToggleTheme={handleToggleTheme}
             onSyncNow={handleManualSync}
+            onReconnectDrive={handleReconnectDrive}
             onSwitchMember={handleSwitchMember}
             onSwitchFile={handleSwitchFile}
             onSignOut={handleSignOut}

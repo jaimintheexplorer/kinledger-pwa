@@ -34,13 +34,55 @@ import { generateId } from '../utils/crypto';
 
 export const DRIVE_FILE_ID_KEY = 'kinledger_drive_file_id';
 export const LAST_SYNCED_KEY = 'kinledger_last_synced';
+const WORKSPACE_READ_CACHE_KEY = 'kinledger_workspace_read_cache';
 const LEGACY_CACHED_LEDGER_KEY = 'kinledger_cached_ledger';
 
 const FILE_ID_PATTERN = /^[a-zA-Z0-9_-]{10,120}$/;
 
-// Purge any legacy cached ledger snapshot so stale localStorage can never override Google Drive
-if (typeof window !== 'undefined') {
+interface WorkspaceReadCachePayload {
+  fileId: string;
+  cachedAt: string;
+  snapshot: WorkspaceSnapshot;
+}
+
+/**
+ * Saves the last-synced workspace snapshot strictly as a local read cache so returning
+ * users see the dashboard immediately when reopening the PWA or when the Drive token expires.
+ * Writes NEVER use this cache as a base — pushWorkspaceWithMerge always pulls fresh from Drive first.
+ */
+export function saveWorkspaceReadCache(fileId: string, snapshot: WorkspaceSnapshot): void {
+  if (typeof window === 'undefined' || !fileId) return;
   try {
+    const payload: WorkspaceReadCachePayload = {
+      fileId: fileId.trim(),
+      cachedAt: nowUtcIso(),
+      snapshot,
+    };
+    localStorage.setItem(WORKSPACE_READ_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota/access errors
+  }
+}
+
+export function loadWorkspaceReadCache(fileId: string | null): LoadedWorkspaceResult | null {
+  if (typeof window === 'undefined' || !fileId) return null;
+  try {
+    const raw = localStorage.getItem(WORKSPACE_READ_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WorkspaceReadCachePayload>;
+    if (!parsed || parsed.fileId !== fileId.trim() || !parsed.snapshot) {
+      return null;
+    }
+    return parseWorkspaceSnapshot(parsed.snapshot);
+  } catch {
+    return null;
+  }
+}
+
+export function clearWorkspaceReadCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(WORKSPACE_READ_CACHE_KEY);
     localStorage.removeItem(LEGACY_CACHED_LEDGER_KEY);
   } catch {
     // Ignore storage access errors
@@ -125,7 +167,7 @@ export function saveLinkedFileId(fileId: string): void {
 export function clearLinkedFileId(): void {
   localStorage.removeItem(DRIVE_FILE_ID_KEY);
   localStorage.removeItem(LAST_SYNCED_KEY);
-  localStorage.removeItem(LEGACY_CACHED_LEDGER_KEY);
+  clearWorkspaceReadCache();
 }
 
 export function recordLastSyncedAt(): string {
@@ -990,6 +1032,7 @@ export async function pullWorkspaceFromDrive(
 
   const result = parseWorkspaceSnapshot(parsed);
   recordLastSyncedAt();
+  saveWorkspaceReadCache(fileId, result.snapshot);
   return result;
 }
 
@@ -1031,7 +1074,9 @@ export async function pushWorkspaceWithMerge(
     }
 
     recordLastSyncedAt();
-    return parseWorkspaceSnapshot(merged);
+    const parsedMerged = parseWorkspaceSnapshot(merged);
+    saveWorkspaceReadCache(fileId, parsedMerged.snapshot);
+    return parsedMerged;
   });
 }
 
@@ -1213,5 +1258,7 @@ export async function createEmptyWorkspaceOnDrive(
 
   saveLinkedFileId(created.id);
   recordLastSyncedAt();
-  return { fileId: created.id, result: parseWorkspaceSnapshot(initialSnapshot) };
+  const parsedCreated = parseWorkspaceSnapshot(initialSnapshot);
+  saveWorkspaceReadCache(created.id, parsedCreated.snapshot);
+  return { fileId: created.id, result: parsedCreated };
 }
