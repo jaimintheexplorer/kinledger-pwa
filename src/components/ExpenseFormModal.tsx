@@ -9,7 +9,12 @@ import {
   Member,
   PendingDriveWrite,
 } from '../types/kinledger';
-import { formatCurrency, getTodayLocalISO, isFutureDate } from '../utils/finance';
+import {
+  formatCurrency,
+  getSharedCategories,
+  getTodayLocalISO,
+  isFutureDate,
+} from '../utils/finance';
 import { generateId } from '../utils/crypto';
 
 interface ExpenseFormModalProps {
@@ -67,16 +72,10 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
     }
   }, [isOpen, editingExpense, presetCategory, activeMember.id]);
 
-  const suggestedCategories = useMemo(() => {
-    const set = new Set<string>();
-    for (const b of ledger.budgets) {
-      if (b.scope === scope && b.category.trim()) set.add(b.category.trim());
-    }
-    for (const e of ledger.expenses) {
-      if (!e.isDeleted && e.scope === scope && e.category.trim()) set.add(e.category.trim());
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [ledger.budgets, ledger.expenses, scope]);
+  const suggestedCategories = useMemo(
+    () => getSharedCategories(ledger, scope).map((c) => c.name),
+    [ledger, scope]
+  );
 
   if (!isOpen) return null;
 
@@ -124,11 +123,16 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
         confirmLabel: 'Save Changes',
         mutate: (remote) => {
           const before = remote.expenses.find((x) => x.id === editingExpense.id) || editingExpense;
+          const matchedCat = remote.categories.find(
+            (c) => !c.isDeleted && c.scope === scope && c.name.toLowerCase() === cleanCategory.toLowerCase()
+          );
+          const resolvedCategoryName = matchedCat?.name || cleanCategory;
           const after: Expense = {
             ...before,
             date,
             amount: parsedAmount,
-            category: cleanCategory,
+            category: resolvedCategoryName,
+            categoryId: matchedCat ? matchedCat.id : before.category === resolvedCategoryName ? before.categoryId : undefined,
             scope,
             paidByMemberId: resolvedPaidBy,
             forMemberId: resolvedForMember,
@@ -144,7 +148,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
             action: 'EXPENSE_UPDATED',
             entityType: 'EXPENSE',
             entityId: after.id,
-            summary: `Updated ${cleanCategory} expense to ${formatCurrency(parsedAmount, remote.currency)} on ${date}`,
+            summary: `Updated ${resolvedCategoryName} expense to ${formatCurrency(parsedAmount, remote.currency)} on ${date}`,
             before: { ...before },
             after: { ...after },
           };
@@ -168,11 +172,16 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
         ],
         confirmLabel: 'Log Expense',
         mutate: (remote) => {
+          const matchedCat = remote.categories.find(
+            (c) => !c.isDeleted && c.scope === scope && c.name.toLowerCase() === cleanCategory.toLowerCase()
+          );
+          const resolvedCategoryName = matchedCat?.name || cleanCategory;
           const newExpense: Expense = {
             id: newId,
             date,
             amount: parsedAmount,
-            category: cleanCategory,
+            category: resolvedCategoryName,
+            categoryId: matchedCat?.id,
             scope,
             paidByMemberId: resolvedPaidBy,
             forMemberId: resolvedForMember,
@@ -193,7 +202,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
             action: 'EXPENSE_CREATED',
             entityType: 'EXPENSE',
             entityId: newId,
-            summary: `Logged ${scope.toLowerCase()} ${cleanCategory} expense of ${formatCurrency(
+            summary: `Logged ${scope.toLowerCase()} ${resolvedCategoryName} expense of ${formatCurrency(
               parsedAmount,
               remote.currency
             )} on ${date}`,
@@ -318,7 +327,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
               list="kinledger-category-suggestions"
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              placeholder="e.g., Groceries, Rent, Utilities"
+              placeholder="Select or enter category"
               className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
             />
             <datalist id="kinledger-category-suggestions">
@@ -328,7 +337,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
             </datalist>
             {suggestedCategories.length > 0 && (
               <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {suggestedCategories.slice(0, 8).map((cat) => (
+                {suggestedCategories.map((cat) => (
                   <button
                     key={cat}
                     type="button"

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Home,
   Loader2,
   Plus,
@@ -7,6 +8,7 @@ import {
   RefreshCw,
   Settings,
   Users,
+  X,
 } from 'lucide-react';
 import {
   AuditLogEntry,
@@ -101,7 +103,9 @@ export default function App() {
   const [activeMember, setActiveMember] = useState<Member | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => getLastSyncedAt());
   const [isSyncing, setIsSyncing] = useState(false);
+  const [justSynced, setJustSynced] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const lastVisibilitySyncRef = useRef<number>(0);
 
   // Navigation & Shared UI state
   const [activeTab, setActiveTab] = useState<NavTab>('home');
@@ -363,7 +367,7 @@ export default function App() {
     setActiveMember(member);
   };
 
-  const handleManualSync = async () => {
+  const handleManualSync = useCallback(async () => {
     const token = getAccessToken() || accessToken;
     if (!token || !linkedFileId) {
       handleAuthExpired();
@@ -375,6 +379,8 @@ export default function App() {
       const fresh = await pullLedgerFromDrive(linkedFileId, token);
       setLedger(fresh);
       setLastSyncedAt(getLastSyncedAt());
+      setJustSynced(true);
+      window.setTimeout(() => setJustSynced(false), 2000);
       if (activeMember) {
         const refreshed = fresh.members.find((m) => m.id === activeMember.id);
         if (refreshed) setActiveMember(refreshed);
@@ -388,7 +394,34 @@ export default function App() {
     } finally {
       setIsSyncing(false);
     }
-  };
+  }, [accessToken, linkedFileId, activeMember, handleAuthExpired]);
+
+  // Force a fresh Google Drive read whenever returning to the app from Android or another tab
+  useEffect(() => {
+    if (!accessToken || !linkedFileId || !ledger || !activeMember) return;
+
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isSyncing || isWritingDrive || pendingWrite || showExpenseForm) return;
+      const now = Date.now();
+      if (now - lastVisibilitySyncRef.current < 3000) return;
+      lastVisibilitySyncRef.current = now;
+      handleManualSync();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityRefresh);
+  }, [
+    accessToken,
+    linkedFileId,
+    ledger,
+    activeMember,
+    isSyncing,
+    isWritingDrive,
+    pendingWrite,
+    showExpenseForm,
+    handleManualSync,
+  ]);
 
   const handleSwitchMember = () => {
     localStorage.removeItem(REMEMBERED_MEMBER_KEY);
@@ -557,22 +590,35 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Primary Top Action: Manual Sync (mobile) + Add Expense (desktop) */}
+          {/* Primary Top Action: Compact Sync / Refresh button + Add Expense (desktop) */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={handleManualSync}
               disabled={isSyncing}
-              className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-50"
+              className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition disabled:opacity-60 ${
+                justSynced
+                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
               aria-label="Sync with Google Drive now"
-              title="Sync Now"
+              title="Fetch latest JSON from Google Drive"
             >
-              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin text-teal-700 dark:text-teal-400' : ''}`} />
+              {justSynced && !isSyncing ? (
+                <Check className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isSyncing ? 'animate-spin text-teal-700 dark:text-teal-400' : ''
+                  }`}
+                />
+              )}
+              <span>{isSyncing ? 'Syncing…' : justSynced ? 'Synced' : 'Sync'}</span>
             </button>
             <button
               type="button"
               onClick={() => openAddExpense()}
-              className="hidden md:inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition"
+              className="hidden md:inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition"
             >
               <Plus className="w-4 h-4" />
               <span>Add Expense</span>
@@ -580,6 +626,23 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Inline Sync Error Banner (visible across all tabs if a manual/background refresh fails) */}
+      {syncError && (
+        <div className="bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 px-4 py-2">
+          <div className="max-w-5xl mx-auto flex items-start justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
+            <span className="font-numeric break-words">{syncError}</span>
+            <button
+              type="button"
+              onClick={() => setSyncError(null)}
+              className="p-1 -mr-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/60 shrink-0"
+              aria-label="Dismiss sync error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Scrollable Content */}
       <main className="flex-1 w-full max-w-5xl mx-auto px-4 pt-5 pb-24 md:pb-10">

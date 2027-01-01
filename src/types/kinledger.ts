@@ -21,9 +21,24 @@ export interface Member {
   [key: string]: unknown;
 }
 
+export interface CategoryItem {
+  id: string;
+  name: string;
+  scope: ExpenseScope;
+  /** Optional default/recurring monthly budget stored directly on the category */
+  budget?: number;
+  /** Optional per-month budget map (YYYY-MM -> amount) stored on the category */
+  monthlyBudgets?: Record<string, number>;
+  isDeleted?: boolean;
+  sortOrder?: number;
+  updatedAt?: string;
+  [key: string]: unknown;
+}
+
 export interface CategoryBudget {
   id: string;
   category: string;
+  categoryId?: string;
   scope: ExpenseScope;
   /** YYYY-MM or 'DEFAULT' for recurring monthly budget */
   month: string;
@@ -37,6 +52,7 @@ export interface Expense {
   date: string; // YYYY-MM-DD
   amount: number;
   category: string;
+  categoryId?: string;
   scope: ExpenseScope;
   /** Member ID who paid, or 'JOINT_ACCOUNT' when paid from the shared household account */
   paidByMemberId: string;
@@ -151,6 +167,7 @@ export interface KinLedgerData {
   ownerEmail?: string;
   updatedAt: string;
   members: Member[];
+  categories: CategoryItem[];
   budgets: CategoryBudget[];
   expenses: Expense[];
   salaries: SalaryEntry[];

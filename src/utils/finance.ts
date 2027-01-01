@@ -1,5 +1,7 @@
 import {
+  CategoryItem,
   Expense,
+  ExpenseScope,
   JOINT_ACCOUNT_ID,
   KinLedgerData,
   Member,
@@ -119,22 +121,142 @@ export function getDynamicMonthOptions(ledger: KinLedgerData): MonthOption[] {
 }
 
 /**
- * Resolves a joint category's budget for a target month:
- * 1) Exact YYYY-MM budget entry
- * 2) Latest prior YYYY-MM budget entry for that category
- * 3) DEFAULT recurring budget entry
+ * Returns categories strictly from the connected shared Drive JSON file
+ * (ledger.categories first, supplemented only by categories already present
+ * in ledger.budgets or active ledger.expenses — never hardcoded defaults).
+ */
+export function getSharedCategories(
+  ledger: KinLedgerData,
+  scope?: ExpenseScope
+): CategoryItem[] {
+  const seen = new Map<string, CategoryItem>();
+
+  // 1. Authoritative categories directly from the shared JSON's `categories` field
+  const rawCats = Array.isArray(ledger.categories) ? ledger.categories : [];
+  for (const cat of rawCats) {
+    if (cat.isDeleted) continue;
+    if (scope && cat.scope !== scope) continue;
+    const cleanName = cat.name.trim();
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase();
+    if (!seen.has(key)) {
+      seen.set(key, cat);
+    }
+  }
+
+  // 2. Supplement only with categories already referenced in budgets / active expenses
+  const extras: CategoryItem[] = [];
+  for (const b of ledger.budgets) {
+    if (scope && b.scope !== scope) continue;
+    const cleanName = b.category.trim();
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase();
+    if (!seen.has(key)) {
+      const derived: CategoryItem = {
+        id: b.categoryId || cleanName,
+        name: cleanName,
+        scope: b.scope,
+      };
+      seen.set(key, derived);
+      extras.push(derived);
+    }
+  }
+
+  for (const e of ledger.expenses) {
+    if (e.isDeleted) continue;
+    if (scope && e.scope !== scope) continue;
+    const cleanName = e.category.trim();
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase();
+    if (!seen.has(key)) {
+      const derived: CategoryItem = {
+        id: e.categoryId || cleanName,
+        name: cleanName,
+        scope: e.scope,
+      };
+      seen.set(key, derived);
+      extras.push(derived);
+    }
+  }
+
+  const fromShared = rawCats.filter((c) => !c.isDeleted && (!scope || c.scope === scope) && c.name.trim());
+  const hasExplicitOrder = fromShared.some((c) => typeof c.sortOrder === 'number');
+  if (hasExplicitOrder) {
+    fromShared.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
+  }
+  extras.sort((a, b) => a.name.localeCompare(b.name));
+
+  // Deduplicate final ordered array preserving shared categories order
+  const ordered: CategoryItem[] = [];
+  const emitted = new Set<string>();
+  for (const item of [...fromShared, ...extras]) {
+    const key = item.name.trim().toLowerCase();
+    if (emitted.has(key)) continue;
+    emitted.add(key);
+    ordered.push(item);
+  }
+  return ordered;
+}
+
+/**
+ * Resolves a joint category's budget for a target month from both:
+ * - Shared `categories` entries (monthlyBudgets[month] -> latest prior monthlyBudget -> default `budget`)
+ * - Shared `budgets` entries (exact YYYY-MM -> latest prior YYYY-MM -> DEFAULT)
  */
 export function resolveJointCategoryBudgetsForMonth(
   ledger: KinLedgerData,
   month: string
 ): Map<string, number> {
-  const byCategory = new Map<string, { exact?: number; latestPrior?: { month: string; amount: number }; fallback?: number }>();
+  const canonicalNameByLower = new Map<string, string>();
+  const byCategoryLower = new Map<
+    string,
+    { exact?: number; latestPrior?: { month: string; amount: number }; fallback?: number }
+  >();
 
+  // 1. Seed from shared JSON `categories` (authoritative display casing + embedded budgets)
+  const rawCats = Array.isArray(ledger.categories) ? ledger.categories : [];
+  for (const cat of rawCats) {
+    if (cat.isDeleted || cat.scope !== 'JOINT') continue;
+    const cleanName = cat.name.trim();
+    if (!cleanName) continue;
+    const lower = cleanName.toLowerCase();
+    if (!canonicalNameByLower.has(lower)) {
+      canonicalNameByLower.set(lower, cleanName);
+    }
+
+    const entry = byCategoryLower.get(lower) || {};
+    if (typeof cat.budget === 'number' && Number.isFinite(cat.budget)) {
+      entry.fallback = cat.budget;
+    }
+    if (cat.monthlyBudgets) {
+      for (const [mKey, mVal] of Object.entries(cat.monthlyBudgets)) {
+        if (!Number.isFinite(mVal)) continue;
+        if (mKey === month) {
+          entry.exact = mVal;
+        } else if (mKey.toUpperCase() === 'DEFAULT') {
+          entry.fallback = mVal;
+        } else if (/^\d{4}-\d{2}$/.test(mKey) && mKey < month) {
+          if (!entry.latestPrior || mKey > entry.latestPrior.month) {
+            entry.latestPrior = { month: mKey, amount: mVal };
+          }
+        }
+      }
+    }
+    if (entry.exact !== undefined || entry.latestPrior !== undefined || entry.fallback !== undefined) {
+      byCategoryLower.set(lower, entry);
+    }
+  }
+
+  // 2. Overlay explicit `budgets` collection entries
   for (const b of ledger.budgets) {
     if (b.scope !== 'JOINT') continue;
     const cat = b.category.trim();
     if (!cat) continue;
-    const entry = byCategory.get(cat) || {};
+    const lower = cat.toLowerCase();
+    if (!canonicalNameByLower.has(lower)) {
+      canonicalNameByLower.set(lower, cat);
+    }
+    const entry = byCategoryLower.get(lower) || {};
     if (b.month === month) {
       entry.exact = b.amount;
     } else if (b.month === 'DEFAULT') {
@@ -144,13 +266,14 @@ export function resolveJointCategoryBudgetsForMonth(
         entry.latestPrior = { month: b.month, amount: b.amount };
       }
     }
-    byCategory.set(cat, entry);
+    byCategoryLower.set(lower, entry);
   }
 
   const result = new Map<string, number>();
-  for (const [cat, entry] of byCategory.entries()) {
+  for (const [lower, entry] of byCategoryLower.entries()) {
+    const displayName = canonicalNameByLower.get(lower) || lower;
     const val = entry.exact ?? entry.latestPrior?.amount ?? entry.fallback ?? 0;
-    result.set(cat, val);
+    result.set(displayName, val);
   }
   return result;
 }
@@ -176,30 +299,61 @@ export interface HomeJointSummary {
 
 /**
  * Computes the joint-only Hero metrics and swipeable joint category cards
+ * directly from the shared JSON's joint categories, budgets, and expenses,
  * sorted highest budget first.
  */
 export function computeHomeJointSummary(ledger: KinLedgerData, month: string): HomeJointSummary {
   const budgetsMap = resolveJointCategoryBudgetsForMonth(ledger, month);
+  const sharedJointCategories = getSharedCategories(ledger, 'JOINT');
+
+  // Build canonical case-insensitive display name lookup
+  const canonicalByLower = new Map<string, string>();
+  const sortOrderByLower = new Map<string, number>();
+  sharedJointCategories.forEach((cat, idx) => {
+    const lower = cat.name.trim().toLowerCase();
+    if (!canonicalByLower.has(lower)) {
+      canonicalByLower.set(lower, cat.name.trim());
+      sortOrderByLower.set(lower, typeof cat.sortOrder === 'number' ? cat.sortOrder : idx);
+    }
+  });
+  for (const catName of budgetsMap.keys()) {
+    const lower = catName.trim().toLowerCase();
+    if (!canonicalByLower.has(lower)) {
+      canonicalByLower.set(lower, catName.trim());
+    }
+  }
+
+  const budgetedByLower = new Map<string, number>();
+  for (const [catName, amt] of budgetsMap.entries()) {
+    budgetedByLower.set(catName.trim().toLowerCase(), amt);
+  }
+
   const jointExpenses = ledger.expenses.filter(
     (e) => !e.isDeleted && e.scope === 'JOINT' && e.date.startsWith(month)
   );
 
-  const expensesByCategory = new Map<string, Expense[]>();
+  const expensesByLower = new Map<string, Expense[]>();
   for (const e of jointExpenses) {
-    const cat = e.category.trim() || 'General';
-    const list = expensesByCategory.get(cat) || [];
+    const cat = e.category.trim() || 'Uncategorized';
+    const lower = cat.toLowerCase();
+    if (!canonicalByLower.has(lower)) {
+      canonicalByLower.set(lower, cat);
+    }
+    const list = expensesByLower.get(lower) || [];
     list.push(e);
-    expensesByCategory.set(cat, list);
+    expensesByLower.set(lower, list);
   }
 
-  const allJointCategories = new Set<string>([
-    ...budgetsMap.keys(),
-    ...expensesByCategory.keys(),
+  const allJointCategoryKeys = new Set<string>([
+    ...sharedJointCategories.map((c) => c.name.trim().toLowerCase()),
+    ...budgetedByLower.keys(),
+    ...expensesByLower.keys(),
   ]);
 
-  const categories: JointCategoryCardSummary[] = Array.from(allJointCategories).map((category) => {
-    const budgeted = budgetsMap.get(category) ?? 0;
-    const catExpenses = (expensesByCategory.get(category) || []).sort((a, b) =>
+  const categories: JointCategoryCardSummary[] = Array.from(allJointCategoryKeys).map((lower) => {
+    const category = canonicalByLower.get(lower) || lower;
+    const budgeted = budgetedByLower.get(lower) ?? 0;
+    const catExpenses = (expensesByLower.get(lower) || []).sort((a, b) =>
       b.date.localeCompare(a.date)
     );
     const actual = catExpenses.reduce((sum, e) => sum + e.amount, 0);
@@ -216,10 +370,13 @@ export function computeHomeJointSummary(ledger: KinLedgerData, month: string): H
     };
   });
 
-  // Sort strictly highest budget first (tie-break highest actual, then alphabetical)
+  // Sort strictly highest budget first (tie-break highest actual, shared sortOrder, then alphabetical)
   categories.sort((a, b) => {
     if (b.budgeted !== a.budgeted) return b.budgeted - a.budgeted;
     if (b.actual !== a.actual) return b.actual - a.actual;
+    const orderA = sortOrderByLower.get(a.category.toLowerCase()) ?? 9999;
+    const orderB = sortOrderByLower.get(b.category.toLowerCase()) ?? 9999;
+    if (orderA !== orderB) return orderA - orderB;
     return a.category.localeCompare(b.category);
   });
 

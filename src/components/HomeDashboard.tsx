@@ -14,6 +14,7 @@ import {
 import {
   AuditLogEntry,
   CategoryBudget,
+  CategoryItem,
   KinLedgerData,
   Member,
   PendingDriveWrite,
@@ -22,6 +23,7 @@ import {
   computeHomeJointSummary,
   formatCurrency,
   getDynamicMonthOptions,
+  getSharedCategories,
 } from '../utils/finance';
 import { generateId } from '../utils/crypto';
 
@@ -51,6 +53,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const summary = useMemo(
     () => computeHomeJointSummary(ledger, selectedMonth),
     [ledger, selectedMonth]
+  );
+
+  const sharedJointCategories = useMemo(
+    () => getSharedCategories(ledger, 'JOINT'),
+    [ledger]
   );
 
   // Swipeable Categorized Overview state
@@ -114,6 +121,37 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       details: [`Category: ${cat} (Joint)`, `Budgeted: ${formatCurrency(amt, ledger.currency)}`],
       confirmLabel: 'Save Budget',
       mutate: (remote) => {
+        const matchedCatIdx = remote.categories.findIndex(
+          (c) => !c.isDeleted && c.scope === 'JOINT' && c.name.toLowerCase() === cat.toLowerCase()
+        );
+        const matchedCat = matchedCatIdx >= 0 ? remote.categories[matchedCatIdx] : undefined;
+
+        // Keep shared `categories` synced if the file tracks categories there
+        let nextCategories = remote.categories;
+        if (matchedCat) {
+          const updatedCat: CategoryItem = {
+            ...matchedCat,
+            updatedAt: nowIso,
+            ...(budgetApplyDefault
+              ? { budget: amt }
+              : matchedCat.monthlyBudgets || matchedCat.budget === undefined
+              ? { monthlyBudgets: { ...(matchedCat.monthlyBudgets || {}), [targetMonth]: amt } }
+              : { budget: amt }),
+          };
+          nextCategories = remote.categories.map((c, idx) =>
+            idx === matchedCatIdx ? updatedCat : c
+          );
+        } else if (remote.categories.length > 0) {
+          const createdCat: CategoryItem = {
+            id: generateId('cat'),
+            name: cat,
+            scope: 'JOINT',
+            ...(budgetApplyDefault ? { budget: amt } : { monthlyBudgets: { [targetMonth]: amt } }),
+            updatedAt: nowIso,
+          };
+          nextCategories = [...remote.categories, createdCat];
+        }
+
         const existingIdx = remote.budgets.findIndex(
           (b) =>
             b.scope === 'JOINT' &&
@@ -125,13 +163,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           existingIdx >= 0
             ? {
                 ...remote.budgets[existingIdx],
-                category: cat,
+                category: matchedCat?.name || cat,
+                categoryId: matchedCat?.id || remote.budgets[existingIdx].categoryId,
                 amount: amt,
                 updatedAt: nowIso,
               }
             : {
                 id: generateId('bud'),
-                category: cat,
+                category: matchedCat?.name || cat,
+                categoryId: matchedCat?.id,
                 scope: 'JOINT',
                 month: targetMonth,
                 amount: amt,
@@ -151,13 +191,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           action: 'BUDGET_SAVED',
           entityType: 'BUDGET',
           entityId: updatedBudget.id,
-          summary: `Set joint budget for ${cat} (${targetMonth}) to ${formatCurrency(amt, remote.currency)}`,
+          summary: `Set joint budget for ${matchedCat?.name || cat} (${targetMonth}) to ${formatCurrency(
+            amt,
+            remote.currency
+          )}`,
           before,
           after: { ...updatedBudget },
         };
 
         return {
           ...remote,
+          categories: nextCategories,
           budgets: nextBudgets,
           auditLogs: [audit, ...remote.auditLogs],
         };
@@ -584,11 +628,35 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <input
                   type="text"
                   required
+                  list="kinledger-joint-budget-categories"
                   value={budgetCategory}
                   onChange={(e) => setBudgetCategory(e.target.value)}
-                  placeholder="e.g., Housing, Groceries, Utilities"
+                  placeholder="Select or enter joint category"
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
                 />
+                <datalist id="kinledger-joint-budget-categories">
+                  {sharedJointCategories.map((c) => (
+                    <option key={c.id} value={c.name} />
+                  ))}
+                </datalist>
+                {sharedJointCategories.length > 0 && (
+                  <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                    {sharedJointCategories.slice(0, 10).map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setBudgetCategory(c.name)}
+                        className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition ${
+                          budgetCategory.toLowerCase() === c.name.toLowerCase()
+                            ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
