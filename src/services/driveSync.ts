@@ -133,13 +133,33 @@ export function normalizeLedgerData(raw: unknown): KinLedgerData {
   const members: Member[] = rawMembers.map((m) => {
     const rec = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
     const rawHash = rec.passwordHash ?? rec.password_hash ?? null;
+    const hasPassword = typeof rawHash === 'string' && rawHash.trim().length > 0;
+    const cleanEmail = String(rec.email || '').trim().toLowerCase();
+    const rawRole = String(rec.role || '').toUpperCase();
+    const normalizedRole: Member['role'] =
+      rawRole === 'ADMIN' || rec.isAdmin === true
+        ? 'ADMIN'
+        : rawRole === 'MEMBER'
+        ? 'MEMBER'
+        : undefined;
+    const rawStatus = rec.inviteStatus ?? rec.invite_status;
+    const normalizedStatus: Member['inviteStatus'] =
+      typeof rawStatus === 'string' && rawStatus.trim().length > 0
+        ? (rawStatus.trim().toUpperCase() as Member['inviteStatus'])
+        : hasPassword
+        ? 'ACTIVE'
+        : cleanEmail
+        ? 'INVITED'
+        : 'RECORD_ONLY';
+
     return {
       ...rec,
       id: String(rec.id || generateId('mem')),
-      name: String(rec.name || rec.displayName || rec.email || 'Member'),
-      email: String(rec.email || '').trim().toLowerCase(),
-      passwordHash: typeof rawHash === 'string' && rawHash.trim().length > 0 ? rawHash : null,
-      inviteStatus: (rec.inviteStatus || rec.invite_status || (rawHash ? 'ACTIVE' : 'INVITED')) as Member['inviteStatus'],
+      name: String(rec.name || rec.displayName || cleanEmail || 'Member'),
+      email: cleanEmail,
+      role: normalizedRole,
+      passwordHash: hasPassword ? (rawHash as string) : null,
+      inviteStatus: normalizedStatus,
       monthlyNetSalary: typeof rec.monthlyNetSalary === 'number' ? rec.monthlyNetSalary : undefined,
       defaultTaxRatePct: typeof rec.defaultTaxRatePct === 'number' ? rec.defaultTaxRatePct : undefined,
       openingCarryOver: typeof rec.openingCarryOver === 'number' ? rec.openingCarryOver : 0,
@@ -302,6 +322,7 @@ export function normalizeLedgerData(raw: unknown): KinLedgerData {
     schemaVersion: Number(obj.schemaVersion ?? 1) || 1,
     householdName: String(obj.householdName || 'KinLedger Household'),
     currency: String(obj.currency || 'USD'),
+    ownerEmail: typeof obj.ownerEmail === 'string' ? obj.ownerEmail.trim().toLowerCase() : undefined,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
     members,
     budgets,
@@ -490,6 +511,7 @@ export async function createEmptyLedgerOnDrive(
     schemaVersion: 1,
     householdName: householdName.trim() || 'KinLedger Household',
     currency: currency.trim().toUpperCase() || 'USD',
+    ownerEmail: cleanEmail,
     updatedAt: nowIso,
     members: [
       {

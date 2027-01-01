@@ -14,6 +14,7 @@ import {
   Users,
 } from 'lucide-react';
 import { KinLedgerData, Member } from '../types/kinledger';
+import { buildInviteUrl, isMemberAdmin } from '../utils/invite';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsScreenProps {
@@ -61,12 +62,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       });
   }, [ledger.auditLogs, auditSearch]);
 
+  const isAdmin = useMemo(() => isMemberAdmin(ledger, activeMember), [ledger, activeMember]);
+  const liveInviteUrl = useMemo(() => buildInviteUrl(linkedFileId), [linkedFileId]);
+
   const handleCopyInviteLink = async () => {
-    const shareUrl = `${window.location.origin}${window.location.pathname}#fileId=${encodeURIComponent(
-      linkedFileId
-    )}`;
     try {
-      await navigator.clipboard.writeText(shareUrl);
+      await navigator.clipboard.writeText(liveInviteUrl);
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2500);
     } catch {
@@ -116,24 +117,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <div className="text-[11px] font-numeric text-slate-500 dark:text-slate-400 break-all">
             File ID: {linkedFileId}
           </div>
+          {isAdmin && (
+            <div className="text-[11px] font-numeric text-teal-800 dark:text-teal-300 break-all">
+              Invite URL: {liveInviteUrl}
+            </div>
+          )}
           <div className="flex flex-wrap gap-2 pt-1">
-            <button
-              type="button"
-              onClick={handleCopyInviteLink}
-              className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131A22] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
-            >
-              {copiedLink ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Copied Invite Link</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy Auto-Link URL</span>
-                </>
-              )}
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={handleCopyInviteLink}
+                className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131A22] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+              >
+                {copiedLink ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Copied Invite Link</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Invite Link</span>
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={onSwitchFile}
@@ -275,7 +283,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {activeMember.name}
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {activeMember.email} · {activeMember.inviteStatus}
+              {activeMember.email} · {isAdmin ? 'Admin' : 'Member'} · {activeMember.inviteStatus}
             </div>
           </div>
         </div>

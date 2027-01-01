@@ -589,6 +589,7 @@ export default function App() {
           <MembersScreen
             ledger={ledger}
             activeMember={activeMember}
+            linkedFileId={linkedFileId}
             selectedMonth={selectedMonth}
             onSelectMonth={setSelectedMonth}
             onRequestDriveWrite={handleRequestDriveWrite}

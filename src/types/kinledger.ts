@@ -1,10 +1,11 @@
-export type InviteStatus = 'INVITED' | 'PENDING' | 'ACTIVE' | 'DISABLED';
+export type InviteStatus = 'RECORD_ONLY' | 'INVITED' | 'PENDING' | 'ACTIVE' | 'DISABLED';
 export type ExpenseScope = 'JOINT' | 'PERSONAL';
 export type SalaryStatus = 'CREDITED' | 'SCHEDULED';
 
 export interface Member {
   id: string;
   name: string;
+  /** Optional email address; empty string when member is tracked purely for record-keeping */
   email: string;
   role?: 'ADMIN' | 'MEMBER';
   passwordHash: string | null;
@@ -147,6 +148,7 @@ export interface KinLedgerData {
   schemaVersion: number;
   householdName: string;
   currency: string;
+  ownerEmail?: string;
   updatedAt: string;
   members: Member[];
   budgets: CategoryBudget[];

@@ -89,8 +89,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   // Pre-fill email if Google user email matches a ledger member
   useEffect(() => {
     if (stage === 'member_login' && ledger && googleUser?.email && !emailInput) {
+      const targetEmail = googleUser.email.trim().toLowerCase();
       const match = ledger.members.find(
-        (m) => m.email.toLowerCase() === googleUser.email.toLowerCase()
+        (m) =>
+          Boolean(m.email) &&
+          m.email.trim().toLowerCase() === targetEmail &&
+          m.inviteStatus !== 'RECORD_ONLY' &&
+          m.inviteStatus !== 'DISABLED'
       );
       if (match) {
         setEmailInput(match.email);
@@ -170,7 +175,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setMemberError('Enter your invited household email address.');
       return;
     }
-    const found = ledger.members.find((m) => m.email.toLowerCase() === cleaned);
+    const found = ledger.members.find(
+      (m) => Boolean(m.email) && m.email.trim().toLowerCase() === cleaned
+    );
     if (!found) {
       setMemberError(
         'No household member matches that email in the linked KinLedger file. Check the address or ask your household admin to invite you.'
@@ -179,6 +186,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     }
     if (found.inviteStatus === 'DISABLED') {
       setMemberError('This member profile has been disabled by the household admin.');
+      return;
+    }
+    if (found.inviteStatus === 'RECORD_ONLY' && found.passwordHash == null) {
+      setMemberError(
+        'This member is currently record-only and has not been invited to sign in yet. Ask a household admin to send an invite.'
+      );
       return;
     }
     setMatchedMember(found);

@@ -2,12 +2,17 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   HandCoins,
+  Mail,
+  Pencil,
   Plus,
+  Send,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -34,25 +39,35 @@ import {
   isFutureDate,
 } from '../utils/finance';
 import { generateId } from '../utils/crypto';
+import {
+  buildInviteEmailBody,
+  buildInviteMailtoUrl,
+  buildInviteUrl,
+  isMemberAdmin,
+} from '../utils/invite';
 
 interface MembersScreenProps {
   ledger: KinLedgerData;
   activeMember: Member;
+  linkedFileId: string;
   selectedMonth: string;
   onSelectMonth: (month: string) => void;
   onRequestDriveWrite: (write: PendingDriveWrite) => void;
 }
 
-type MembersSubView = 'profile' | 'debts';
+type MembersSubView = 'profile' | 'debts' | 'roster';
 
 export const MembersScreen: React.FC<MembersScreenProps> = ({
   ledger,
   activeMember,
+  linkedFileId,
   selectedMonth,
   onSelectMonth,
   onRequestDriveWrite,
 }) => {
   const [subView, setSubView] = useState<MembersSubView>('profile');
+  const isAdmin = useMemo(() => isMemberAdmin(ledger, activeMember), [ledger, activeMember]);
+  const liveInviteUrl = useMemo(() => buildInviteUrl(linkedFileId), [linkedFileId]);
   const activeMembers = useMemo(
     () => ledger.members.filter((m) => m.inviteStatus !== 'DISABLED'),
     [ledger.members]
@@ -79,16 +94,21 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
   const [settleNote, setSettleNote] = useState('');
   const [settleError, setSettleError] = useState<string | null>(null);
 
-  const [quickRecordMode, setQuickRecordMode] = useState<'salary' | 'contribution' | 'investment' | 'invite' | null>(null);
+  const [quickRecordMode, setQuickRecordMode] = useState<'salary' | 'contribution' | 'investment' | 'member' | null>(null);
+  const [editingMember, setEditingMember] = useState<Member | null>(null);
   const [recAmount, setRecAmount] = useState('');
   const [recTaxRate, setRecTaxRate] = useState('');
   const [recStatus, setRecStatus] = useState<'CREDITED' | 'SCHEDULED'>('CREDITED');
   const [recDate, setRecDate] = useState(getTodayLocalISO());
   const [recLabel, setRecLabel] = useState('');
   const [recNote, setRecNote] = useState('');
-  const [inviteName, setInviteName] = useState('');
-  const [inviteEmail, setInviteEmail] = useState('');
+  const [memberName, setMemberName] = useState('');
+  const [memberEmail, setMemberEmail] = useState('');
+  const [memberRole, setMemberRole] = useState<'MEMBER' | 'ADMIN'>('MEMBER');
+  const [memberNetSalary, setMemberNetSalary] = useState('');
   const [quickError, setQuickError] = useState<string | null>(null);
+  const [inviteModalMember, setInviteModalMember] = useState<Member | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const effectiveMemberId = useMemo(() => {
     if (activeMembers.some((m) => m.id === selectedMemberId)) return selectedMemberId;
@@ -213,64 +233,241 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
     });
   };
 
+  const openAddMemberModal = () => {
+    setQuickError(null);
+    setEditingMember(null);
+    setMemberName('');
+    setMemberEmail('');
+    setMemberRole('MEMBER');
+    setMemberNetSalary('');
+    setQuickRecordMode('member');
+  };
+
+  const openEditMemberModal = (member: Member) => {
+    setQuickError(null);
+    setEditingMember(member);
+    setMemberName(member.name);
+    setMemberEmail(member.email || '');
+    setMemberRole(isMemberAdmin(ledger, member) ? 'ADMIN' : 'MEMBER');
+    setMemberNetSalary(
+      typeof member.monthlyNetSalary === 'number' && member.monthlyNetSalary > 0
+        ? String(member.monthlyNetSalary)
+        : ''
+    );
+    setQuickRecordMode('member');
+  };
+
+  const handleCopyInviteLink = async (key: string) => {
+    try {
+      await navigator.clipboard.writeText(liveInviteUrl);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2500);
+    } catch {
+      // Ignore clipboard failure gracefully
+    }
+  };
+
+  const handleSendInviteForRecordOnly = (member: Member) => {
+    if (!member.email) return;
+    const nowIso = new Date().toISOString();
+    onRequestDriveWrite({
+      title: 'Enable App Login & Send Invite',
+      description: `Mark ${member.name} (${member.email}) as INVITED in Google Drive so they can activate their account with a first-time password when they open your invite link.`,
+      details: [
+        `Member: ${member.name}`,
+        `Email: ${member.email}`,
+        `Invite URL: ${liveInviteUrl}`,
+      ],
+      confirmLabel: 'Mark Invited & Prepare Email',
+      mutate: (remote) => {
+        const target = remote.members.find((m) => m.id === member.id) || member;
+        const updated: Member = {
+          ...target,
+          inviteStatus: target.passwordHash ? 'ACTIVE' : 'INVITED',
+          updatedAt: nowIso,
+        };
+        const audit: AuditLogEntry = {
+          id: generateId('aud'),
+          timestamp: nowIso,
+          actorEmail: activeMember.email,
+          actorName: activeMember.name,
+          action: 'MEMBER_UPDATED',
+          entityType: 'MEMBER',
+          entityId: member.id,
+          summary: `Enabled invite login for ${member.name} (${member.email})`,
+          before: { inviteStatus: target.inviteStatus },
+          after: { inviteStatus: updated.inviteStatus },
+        };
+        return {
+          ...remote,
+          members: remote.members.map((m) => (m.id === member.id ? updated : m)),
+          auditLogs: [audit, ...remote.auditLogs],
+        };
+      },
+      onSuccess: (merged) => {
+        const refreshed = merged.members.find((m) => m.id === member.id) || {
+          ...member,
+          inviteStatus: 'INVITED' as const,
+        };
+        setInviteModalMember(refreshed);
+      },
+    });
+  };
+
   const handleQuickRecordSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setQuickError(null);
     const nowIso = new Date().toISOString();
 
-    if (quickRecordMode === 'invite') {
-      const cleanEmail = inviteEmail.trim().toLowerCase();
-      const cleanName = inviteName.trim();
-      if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
-        setQuickError('Enter a valid name and email address.');
+    if (quickRecordMode === 'member') {
+      const cleanName = memberName.trim();
+      const cleanEmail = memberEmail.trim().toLowerCase();
+      const parsedSalary = memberNetSalary.trim() ? Number(memberNetSalary) : undefined;
+
+      if (!cleanName) {
+        setQuickError('Enter a member name.');
         return;
       }
-      if (ledger.members.some((m) => m.email.toLowerCase() === cleanEmail)) {
-        setQuickError('A household member with this email already exists.');
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setQuickError('Enter a valid email address, or leave it blank for a record-only member.');
         return;
       }
-      const newMemberId = generateId('mem');
-      onRequestDriveWrite({
-        title: 'Invite Household Member',
-        description: `Add ${cleanName} (${cleanEmail}) with inviteStatus = "INVITED" and passwordHash = null so they can set their password on first login.`,
-        details: [`Name: ${cleanName}`, `Email: ${cleanEmail}`],
-        confirmLabel: 'Save Invite',
-        mutate: (remote) => {
-          const member: Member = {
-            id: newMemberId,
-            name: cleanName,
-            email: cleanEmail,
-            role: 'MEMBER',
-            passwordHash: null,
-            inviteStatus: 'INVITED',
-            openingCarryOver: 0,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          const audit: AuditLogEntry = {
-            id: generateId('aud'),
-            timestamp: nowIso,
-            actorEmail: activeMember.email,
-            actorName: activeMember.name,
-            action: 'MEMBER_UPDATED',
-            entityType: 'MEMBER',
-            entityId: newMemberId,
-            summary: `Invited household member ${cleanName} (${cleanEmail})`,
-            before: null,
-            after: { id: newMemberId, name: cleanName, email: cleanEmail, inviteStatus: 'INVITED' },
-          };
-          return {
-            ...remote,
-            members: [...remote.members, member],
-            auditLogs: [audit, ...remote.auditLogs],
-          };
-        },
-        onSuccess: () => {
-          setQuickRecordMode(null);
-          setInviteName('');
-          setInviteEmail('');
-        },
-      });
+      if (parsedSalary !== undefined && (!Number.isFinite(parsedSalary) || parsedSalary < 0)) {
+        setQuickError('Monthly post-tax salary must be 0 or greater.');
+        return;
+      }
+      if (
+        cleanEmail &&
+        ledger.members.some(
+          (m) =>
+            m.id !== editingMember?.id &&
+            Boolean(m.email) &&
+            m.email.trim().toLowerCase() === cleanEmail
+        )
+      ) {
+        setQuickError('Another household member already uses that email address.');
+        return;
+      }
+
+      if (editingMember) {
+        onRequestDriveWrite({
+          title: 'Update Household Member',
+          description: `Save updates for ${cleanName} to the shared Google Drive ledger.`,
+          details: [
+            `Name: ${cleanName}`,
+            `Email: ${cleanEmail || 'None (record-only)'}`,
+            `Role: ${memberRole === 'ADMIN' ? 'Admin' : 'Member'}`,
+          ],
+          confirmLabel: 'Save Member',
+          mutate: (remote) => {
+            const existing = remote.members.find((m) => m.id === editingMember.id) || editingMember;
+            const nextStatus: Member['inviteStatus'] = !cleanEmail && !existing.passwordHash
+              ? 'RECORD_ONLY'
+              : existing.inviteStatus;
+            const updated: Member = {
+              ...existing,
+              name: cleanName,
+              email: cleanEmail,
+              role: memberRole,
+              monthlyNetSalary: parsedSalary,
+              inviteStatus: nextStatus,
+              updatedAt: nowIso,
+            };
+            const audit: AuditLogEntry = {
+              id: generateId('aud'),
+              timestamp: nowIso,
+              actorEmail: activeMember.email,
+              actorName: activeMember.name,
+              action: 'MEMBER_UPDATED',
+              entityType: 'MEMBER',
+              entityId: existing.id,
+              summary: `Updated household member ${cleanName}`,
+              before: {
+                name: existing.name,
+                email: existing.email,
+                role: existing.role,
+                inviteStatus: existing.inviteStatus,
+              },
+              after: {
+                name: updated.name,
+                email: updated.email,
+                role: updated.role,
+                inviteStatus: updated.inviteStatus,
+              },
+            };
+            return {
+              ...remote,
+              members: remote.members.map((m) => (m.id === existing.id ? updated : m)),
+              auditLogs: [audit, ...remote.auditLogs],
+            };
+          },
+          onSuccess: () => {
+            setQuickRecordMode(null);
+            setEditingMember(null);
+          },
+        });
+      } else {
+        const newMemberId = generateId('mem');
+        onRequestDriveWrite({
+          title: 'Add Household Member',
+          description: cleanEmail
+            ? `Add ${cleanName} to the ledger. You can send an optional email invite anytime from the Members list.`
+            : `Add ${cleanName} as a record-only household member for tracking salary, expenses, and proportional splits without requiring an app login.`,
+          details: [
+            `Name: ${cleanName}`,
+            `Email: ${cleanEmail || 'None (record-only)'}`,
+            `Role: ${memberRole === 'ADMIN' ? 'Admin' : 'Member'}`,
+          ],
+          confirmLabel: 'Add Member',
+          mutate: (remote) => {
+            const member: Member = {
+              id: newMemberId,
+              name: cleanName,
+              email: cleanEmail,
+              role: memberRole,
+              passwordHash: null,
+              inviteStatus: 'RECORD_ONLY',
+              monthlyNetSalary: parsedSalary,
+              openingCarryOver: 0,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            const audit: AuditLogEntry = {
+              id: generateId('aud'),
+              timestamp: nowIso,
+              actorEmail: activeMember.email,
+              actorName: activeMember.name,
+              action: 'MEMBER_UPDATED',
+              entityType: 'MEMBER',
+              entityId: newMemberId,
+              summary: cleanEmail
+                ? `Added household member ${cleanName} (${cleanEmail}, record-only until invited)`
+                : `Added record-only household member ${cleanName}`,
+              before: null,
+              after: {
+                id: newMemberId,
+                name: cleanName,
+                email: cleanEmail,
+                role: memberRole,
+                inviteStatus: 'RECORD_ONLY',
+              },
+            };
+            return {
+              ...remote,
+              members: [...remote.members, member],
+              auditLogs: [audit, ...remote.auditLogs],
+            };
+          },
+          onSuccess: () => {
+            setQuickRecordMode(null);
+            setMemberName('');
+            setMemberEmail('');
+            setMemberNetSalary('');
+            setMemberRole('MEMBER');
+            setSubView('roster');
+          },
+        });
+      }
       return;
     }
 
@@ -436,46 +633,54 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Sub-view Switcher: Member Profile | Debt & Settlement */}
+      {/* Sub-view Switcher: Profile | Debts | Roster */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex-1 sm:flex-none inline-grid grid-cols-2 p-1 rounded-xl bg-slate-200/75 dark:bg-slate-800/80">
+        <div className="flex-1 sm:flex-none inline-grid grid-cols-3 p-1 rounded-xl bg-slate-200/75 dark:bg-slate-800/80">
           <button
             type="button"
             onClick={() => setSubView('profile')}
-            className={`min-h-[40px] px-4 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
               subView === 'profile'
                 ? 'bg-white dark:bg-[#131A22] text-slate-900 dark:text-slate-100 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            Member Profile
+            Profile
           </button>
           <button
             type="button"
             onClick={() => setSubView('debts')}
-            className={`min-h-[40px] px-4 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
               subView === 'debts'
                 ? 'bg-white dark:bg-[#131A22] text-slate-900 dark:text-slate-100 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            Debt &amp; Settlement
+            Debts
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView('roster')}
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+              subView === 'roster'
+                ? 'bg-white dark:bg-[#131A22] text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            Roster
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setQuickError(null);
-            setInviteName('');
-            setInviteEmail('');
-            setQuickRecordMode('invite');
-          }}
-          className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A22] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-        >
-          <UserPlus className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-          <span className="hidden sm:inline">Invite Member</span>
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={openAddMemberModal}
+            className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A22] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+            <span className="hidden sm:inline">Add Member</span>
+          </button>
+        )}
       </div>
 
       {subView === 'profile' && profile && (
@@ -1005,7 +1210,11 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
                           >
                             <div>{rowMember.name}</div>
                             <div className="text-[11px] font-normal text-slate-500 dark:text-slate-400 truncate max-w-[116px]">
-                              {rowMember.id === activeMember.id ? 'You' : rowMember.inviteStatus.toLowerCase()}
+                              {rowMember.id === activeMember.id
+                                ? 'You'
+                                : rowMember.inviteStatus === 'RECORD_ONLY'
+                                ? 'Record-only'
+                                : rowMember.inviteStatus.toLowerCase()}
                             </div>
                           </th>
 
@@ -1332,7 +1541,267 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
         </div>
       )}
 
-      {/* QUICK RECORD MODAL (Salary / Contribution / Investment / Invite Member) */}
+      {/* HOUSEHOLD ROSTER & OPTIONAL INVITES VIEW */}
+      {subView === 'roster' && (
+        <div className="space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                Household Members
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {isAdmin
+                  ? 'Add members for tracking with or without email. Send an optional invite whenever ready.'
+                  : 'Household roster managed by your ledger admin.'}
+              </p>
+            </div>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={openAddMemberModal}
+                className="min-h-[44px] px-3.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>Add Member</span>
+              </button>
+            )}
+          </div>
+
+          <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+            {activeMembers.map((m) => {
+              const memberIsAdmin = isMemberAdmin(ledger, m);
+              const hasEmail = Boolean(m.email && m.email.trim().length > 0);
+              const statusLabel =
+                m.inviteStatus === 'ACTIVE'
+                  ? 'Active'
+                  : m.inviteStatus === 'INVITED' || m.inviteStatus === 'PENDING'
+                  ? 'Invited'
+                  : 'Record-only';
+              const mailtoHref = hasEmail
+                ? buildInviteMailtoUrl({
+                    email: m.email,
+                    memberName: m.name,
+                    householdName: ledger.householdName,
+                    fileId: linkedFileId,
+                    inviterName: activeMember.name,
+                  })
+                : '';
+
+              return (
+                <div
+                  key={m.id}
+                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {m.name} {m.id === activeMember.id ? '(You)' : ''}
+                    </div>
+                    <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span>{memberIsAdmin ? 'Admin' : 'Member'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{statusLabel}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate max-w-[220px]">
+                        {hasEmail ? m.email : 'No email (tracking only)'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {isAdmin && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {hasEmail ? (
+                        <>
+                          {m.inviteStatus === 'RECORD_ONLY' ? (
+                            <button
+                              type="button"
+                              onClick={() => handleSendInviteForRecordOnly(m)}
+                              className="min-h-[40px] px-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Send Invite</span>
+                            </button>
+                          ) : (
+                            <a
+                              href={mailtoHref}
+                              onClick={() => setInviteModalMember(m)}
+                              className="min-h-[40px] px-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Send Invite</span>
+                            </a>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleCopyInviteLink(m.id)}
+                            className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            {copiedKey === m.id ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copy Link</span>
+                              </>
+                            )}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => openEditMemberModal(m)}
+                          className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50/70 dark:hover:bg-teal-950/40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>Add Email</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => openEditMemberModal(m)}
+                        className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        aria-label={`Edit ${m.name}`}
+                        title="Edit member"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {isAdmin && (
+            <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Cross-Platform Auto-Link Invite URL
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyInviteLink('roster_banner')}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  {copiedKey === 'roster_banner' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Invite Link</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <p className="font-numeric text-[11px] text-teal-800 dark:text-teal-300 break-all">
+                {liveInviteUrl}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                iPhone users open this link in Safari and tap Share → Add to Home Screen. Android users can open it in Chrome or link the same File ID in the KinLedger Android app.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SEND INVITE EMAIL + COPY LINK FALLBACK MODAL */}
+      {inviteModalMember && inviteModalMember.email && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="send-invite-modal-title"
+        >
+          <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-[#131A22] border-t sm:border border-slate-200 dark:border-slate-800 p-6 pb-safe shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3
+                  id="send-invite-modal-title"
+                  className="text-base font-bold text-slate-900 dark:text-slate-100"
+                >
+                  Invite {inviteModalMember.name}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {inviteModalMember.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInviteModalMember(null)}
+                className="min-h-[44px] min-w-[44px] -mr-2 -mt-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close invite dialog"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-2">
+              <div className="font-numeric text-[11px] text-teal-800 dark:text-teal-300 break-all">
+                {liveInviteUrl}
+              </div>
+              <p className="leading-relaxed">
+                iPhone users open the link in Safari and tap <strong>Share → Add to Home Screen</strong>. Android users can open it in Chrome or install the KinLedger Android app and link the same File ID.
+              </p>
+            </div>
+
+            <details className="text-xs text-slate-600 dark:text-slate-400">
+              <summary className="cursor-pointer font-medium text-slate-700 dark:text-slate-300">
+                Preview invite email text
+              </summary>
+              <pre className="mt-2 rounded-xl bg-slate-50 dark:bg-slate-900 p-3 text-[11px] whitespace-pre-wrap font-sans leading-relaxed text-slate-700 dark:text-slate-300">
+                {buildInviteEmailBody({
+                  memberName: inviteModalMember.name,
+                  householdName: ledger.householdName,
+                  fileId: linkedFileId,
+                  inviterName: activeMember.name,
+                })}
+              </pre>
+            </details>
+
+            <div className="flex flex-col gap-2.5">
+              <a
+                href={buildInviteMailtoUrl({
+                  email: inviteModalMember.email,
+                  memberName: inviteModalMember.name,
+                  householdName: ledger.householdName,
+                  fileId: linkedFileId,
+                  inviterName: activeMember.name,
+                })}
+                className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold flex items-center justify-center gap-2 transition"
+              >
+                <Mail className="w-4 h-4" />
+                <span>Open Email App (Send Invite)</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => handleCopyInviteLink('invite_modal')}
+                className="w-full min-h-[46px] rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-center gap-2 transition"
+              >
+                {copiedKey === 'invite_modal' ? (
+                  <>
+                    <Check className="w-4 h-4 text-emerald-600" />
+                    <span>Copied Invite Link</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-4 h-4" />
+                    <span>Copy Invite Link</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* QUICK RECORD MODAL (Salary / Contribution / Investment / Add or Edit Member) */}
       {quickRecordMode && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-0 sm:p-4"
@@ -1348,11 +1817,16 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
                   ? 'Log Joint Account Contribution'
                   : quickRecordMode === 'investment'
                   ? 'Log Investment'
-                  : 'Invite Household Member'}
+                  : editingMember
+                  ? 'Edit Household Member'
+                  : 'Add Household Member'}
               </h3>
               <button
                 type="button"
-                onClick={() => setQuickRecordMode(null)}
+                onClick={() => {
+                  setQuickRecordMode(null);
+                  setEditingMember(null);
+                }}
                 className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                 aria-label="Close form"
               >
@@ -1361,7 +1835,7 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
             </div>
 
             <form onSubmit={handleQuickRecordSubmit} className="mt-4 space-y-3.5">
-              {quickRecordMode === 'invite' ? (
+              {quickRecordMode === 'member' ? (
                 <>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -1370,24 +1844,56 @@ export const MembersScreen: React.FC<MembersScreenProps> = ({
                     <input
                       type="text"
                       required
-                      value={inviteName}
-                      onChange={(e) => setInviteName(e.target.value)}
+                      value={memberName}
+                      onChange={(e) => setMemberName(e.target.value)}
                       placeholder="Full name"
                       className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Invited Email Address
+                      Email Address (optional)
                     </label>
                     <input
                       type="email"
-                      required
-                      value={inviteEmail}
-                      onChange={(e) => setInviteEmail(e.target.value)}
-                      placeholder="member@example.com"
+                      value={memberEmail}
+                      onChange={(e) => setMemberEmail(e.target.value)}
+                      placeholder="Leave blank for record-only tracking"
                       className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                     />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Members without an email still work for salary, expenses, and proportional splits. You can add an email and send an invite anytime later.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Monthly Net Salary (optional)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        inputMode="decimal"
+                        value={memberNetSalary}
+                        onChange={(e) => setMemberNetSalary(e.target.value)}
+                        placeholder="0.00"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-numeric text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Role
+                      </label>
+                      <select
+                        value={memberRole}
+                        onChange={(e) => setMemberRole(e.target.value as 'MEMBER' | 'ADMIN')}
+                        className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="MEMBER">Member</option>
+                        <option value="ADMIN">Admin</option>
+                      </select>
+                    </div>
                   </div>
                 </>
               ) : (
