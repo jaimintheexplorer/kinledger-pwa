@@ -260,6 +260,50 @@ export function parseWorkspaceSnapshot(raw: unknown): LoadedWorkspaceResult {
   };
 
   // 1. members
+  const resolveMemberRole = (
+    rec: Record<string, unknown>,
+    grossMonthlyIncome: number,
+    netTakeHomePay: number
+  ): MemberRole => {
+    const rawRole = typeof rec.role === 'string' ? rec.role.trim().toUpperCase() : '';
+    if (rawRole) {
+      if (
+        rawRole === 'DEPENDENT' ||
+        rawRole === 'NON_EARNER' ||
+        rawRole === 'NONEARNER' ||
+        rawRole === 'NON-EARNER'
+      ) {
+        return 'DEPENDENT';
+      }
+      if (rawRole === 'EARNER' || rawRole === 'PRIMARY' || rawRole === 'INCOME_EARNER') {
+        return 'EARNER';
+      }
+    }
+
+    if (typeof rec.isEarner === 'boolean') {
+      return rec.isEarner ? 'EARNER' : 'DEPENDENT';
+    }
+    if (typeof rec.isDependent === 'boolean') {
+      return rec.isDependent ? 'DEPENDENT' : 'EARNER';
+    }
+
+    const rawType = typeof rec.memberType === 'string' ? rec.memberType.trim().toUpperCase() : '';
+    if (rawType === 'DEPENDENT') return 'DEPENDENT';
+    if (rawType === 'EARNER') return 'EARNER';
+
+    const altSalary =
+      (typeof rec.salary === 'number' && Number.isFinite(rec.salary) ? rec.salary : 0) ||
+      (typeof rec.monthlyNetSalary === 'number' && Number.isFinite(rec.monthlyNetSalary)
+        ? rec.monthlyNetSalary
+        : 0);
+
+    if (grossMonthlyIncome > 0 || netTakeHomePay > 0 || altSalary > 0) {
+      return 'EARNER';
+    }
+
+    return 'EARNER';
+  };
+
   const members: HouseholdMember[] = readArrayField('members').map((rec, idx) => {
     const ctx = `members[${idx}]`;
     const id =
@@ -271,16 +315,12 @@ export function parseWorkspaceSnapshot(raw: unknown): LoadedWorkspaceResult {
         ? rec.name.trim()
         : (warnings.push(`${ctx} (${id}): missing "name"`), id);
     const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : '';
-    const rawRole = typeof rec.role === 'string' ? rec.role.toUpperCase() : '';
-    const role: MemberRole =
-      rawRole === 'DEPENDENT'
-        ? 'DEPENDENT'
-        : rawRole === 'EARNER'
-        ? 'EARNER'
-        : (warnings.push(`${ctx} (${name}): missing or invalid "role" (expected EARNER or DEPENDENT)`), 'EARNER');
-    const rawTaxMode = typeof rec.salaryTaxMode === 'string' ? rec.salaryTaxMode.toUpperCase() : 'POST_TAX';
+    const grossMonthlyIncome = requireNumber(rec, 'grossMonthlyIncome', `${ctx} (${name})`, warnings, 0);
+    const netTakeHomePay = requireNumber(rec, 'netTakeHomePay', `${ctx} (${name})`, warnings, 0);
+    const role = resolveMemberRole(rec, grossMonthlyIncome, netTakeHomePay);
+    const rawTaxMode = typeof rec.salaryTaxMode === 'string' ? rec.salaryTaxMode.trim().toUpperCase() : 'POST_TAX';
     const salaryTaxMode: SalaryTaxMode = rawTaxMode === 'PRE_TAX' ? 'PRE_TAX' : 'POST_TAX';
-    const rawStatus = typeof rec.inviteStatus === 'string' ? rec.inviteStatus.toUpperCase() : INVITE_STATUS_ACTIVE;
+    const rawStatus = typeof rec.inviteStatus === 'string' ? rec.inviteStatus.trim().toUpperCase() : INVITE_STATUS_ACTIVE;
     const inviteStatus = rawStatus === INVITE_STATUS_PENDING ? INVITE_STATUS_PENDING : INVITE_STATUS_ACTIVE;
 
     return {
@@ -292,8 +332,8 @@ export function parseWorkspaceSnapshot(raw: unknown): LoadedWorkspaceResult {
       passwordHash: typeof rec.passwordHash === 'string' && rec.passwordHash.trim() ? rec.passwordHash : null,
       inviteStatus,
       role,
-      grossMonthlyIncome: requireNumber(rec, 'grossMonthlyIncome', `${ctx} (${name})`, warnings, 0),
-      netTakeHomePay: requireNumber(rec, 'netTakeHomePay', `${ctx} (${name})`, warnings, 0),
+      grossMonthlyIncome,
+      netTakeHomePay,
       salaryTaxMode,
       estimatedTaxRatePercent:
         typeof rec.estimatedTaxRatePercent === 'number' && Number.isFinite(rec.estimatedTaxRatePercent)
