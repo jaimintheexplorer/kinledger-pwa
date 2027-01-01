@@ -1,0 +1,8 @@
+{
+  "name": "KinLedger",
+  "description": "Zero-backend mobile-first PWA companion for KinLedger household finances, synced directly with your shared Google Drive ledger.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
