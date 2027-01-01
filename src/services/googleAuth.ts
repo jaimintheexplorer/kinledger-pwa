@@ -8,7 +8,7 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 export const SCOPES = [DRIVE_SCOPE];
 
 export type AuthProviderMode = 'firebase' | 'gis';
@@ -74,7 +74,7 @@ const firebaseAuth = getAuth(firebaseApp);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope(DRIVE_SCOPE);
 googleProvider.setCustomParameters({
-  prompt: 'select_account',
+  prompt: 'consent select_account',
 });
 
 // Strict in-memory token cache (NEVER persisted to localStorage/sessionStorage)
@@ -119,7 +119,7 @@ export function initAuth(
 }
 
 /**
- * Primary sign-in using Firebase Auth + GoogleAuthProvider (drive.file scope).
+ * Primary sign-in using Firebase Auth + GoogleAuthProvider (Drive scope).
  * Works seamlessly in AI Studio preview and deployed Firebase-backed hosts.
  */
 export async function googleSignInFirebase(): Promise<{ user: GoogleSessionUser; accessToken: string }> {
@@ -146,7 +146,7 @@ export async function googleSignInFirebase(): Promise<{ user: GoogleSessionUser;
 
 /**
  * Direct Google Identity Services (GIS) OAuth 2.0 token flow for static GitHub Pages hosting.
- * Uses VITE_GOOGLE_CLIENT_ID (or provisioned oAuthClientId) with drive.file scope.
+ * Uses VITE_GOOGLE_CLIENT_ID (or provisioned oAuthClientId) with Drive scope.
  */
 export async function googleSignInGis(explicitClientId?: string): Promise<{ user: GoogleSessionUser; accessToken: string }> {
   const clientId = (explicitClientId || getActiveGisClientId()).trim();
@@ -181,7 +181,7 @@ export async function googleSignInGis(explicitClientId?: string): Promise<{ user
 
     cachedAccessToken = token;
 
-    // Fetch minimal user profile via Drive About endpoint (covered by drive.file scope)
+    // Fetch minimal user profile via Drive About endpoint (covered by Drive scope)
     let email = '';
     let displayName = 'Google Drive User';
     try {

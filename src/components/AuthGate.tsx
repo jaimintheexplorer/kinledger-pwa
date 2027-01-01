@@ -37,10 +37,12 @@ interface AuthGateProps {
   autoLinkedFromUrl: boolean;
   ledger: KinLedgerData | null;
   isSigningIn: boolean;
+  isLoadingFile: boolean;
   notice: string | null;
   onGoogleSignIn: (mode?: AuthProviderMode) => Promise<void>;
   onGoogleSignOut: () => Promise<void>;
   onLinkFileId: (fileId: string) => Promise<void>;
+  onRetryLoadFile: () => Promise<void>;
   onCreateEmptyLedger: (householdName: string, currency: string) => Promise<void>;
   onChangeFile: () => void;
   onActivateFirstLoginMember: (member: Member, passwordHash: string) => Promise<void>;
@@ -55,10 +57,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   autoLinkedFromUrl,
   ledger,
   isSigningIn,
+  isLoadingFile,
   notice,
   onGoogleSignIn,
   onGoogleSignOut,
   onLinkFileId,
+  onRetryLoadFile,
   onCreateEmptyLedger,
   onChangeFile,
   onActivateFirstLoginMember,
@@ -335,7 +339,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <div className="mt-4 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-3 border-t border-slate-100 dark:border-slate-800/80">
               <span className="inline-flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-                Scoped to Drive files you open
+                Google Drive access for shared ledgers
               </span>
               {!hasCustomGisClientId() && (
                 <button
@@ -545,24 +549,45 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
         {/* STAGE 3: Pulling JSON from Google Drive */}
         {stage === 'loading_file' && (
-          <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-8 text-center shadow-xs">
-            <RefreshCw className="w-8 h-8 animate-spin text-teal-700 dark:text-teal-400 mx-auto" />
+          <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-6 sm:p-8 text-center shadow-xs">
+            <RefreshCw
+              className={`w-8 h-8 text-teal-700 dark:text-teal-400 mx-auto ${
+                isLoadingFile ? 'animate-spin' : ''
+              }`}
+            />
             <h2 className="mt-4 text-base font-bold text-slate-900 dark:text-slate-100">
-              Syncing Shared Ledger
+              {notice && !isLoadingFile ? 'Could Not Read Shared Ledger' : 'Syncing Shared Ledger'}
             </h2>
             <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-              Downloading the latest KinLedger JSON directly from Google Drive…
+              {notice && !isLoadingFile
+                ? `Linked File ID: ${linkedFileId}`
+                : 'Downloading the latest KinLedger JSON directly from Google Drive…'}
             </p>
             {notice && (
-              <div className="mt-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 text-left">
-                {notice}
-                <div className="mt-2.5 flex gap-2">
+              <div className="mt-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-3 text-xs text-rose-800 dark:text-rose-200 text-left space-y-3">
+                <div className="font-numeric break-words leading-relaxed">{notice}</div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onRetryLoadFile()}
+                    disabled={isLoadingFile}
+                    className="min-h-[38px] px-3 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold disabled:opacity-50"
+                  >
+                    Retry
+                  </button>
                   <button
                     type="button"
                     onClick={onChangeFile}
-                    className="underline font-semibold"
+                    className="min-h-[38px] px-3 rounded-lg border border-rose-300 dark:border-rose-800 font-semibold text-rose-900 dark:text-rose-100"
                   >
                     Choose another File ID
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onGoogleSignOut}
+                    className="min-h-[38px] px-2 font-medium underline"
+                  >
+                    Switch Google account
                   </button>
                 </div>
               </div>

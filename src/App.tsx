@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Home,
   Loader2,
@@ -187,14 +187,33 @@ export default function App() {
     [handleAuthExpired, hydrateMemberSessionIfRemembered]
   );
 
-  // Automatically pull file once signed in with a linked fileId
+  const lastAutoPullKeyRef = useRef<string | null>(null);
+
+  // Automatically pull file once per (accessToken, linkedFileId) pair to avoid retry loops on 403/404
   useEffect(() => {
-    if (accessToken && linkedFileId && !ledger && !isLoadingFile) {
+    if (!accessToken || !linkedFileId) {
+      lastAutoPullKeyRef.current = null;
+      return;
+    }
+    const pullKey = `${accessToken.slice(0, 12)}::${linkedFileId}`;
+    if (!ledger && !isLoadingFile && lastAutoPullKeyRef.current !== pullKey) {
+      lastAutoPullKeyRef.current = pullKey;
       pullSharedFile(linkedFileId, accessToken).catch(() => {
-        // Error already reflected in authNotice
+        // Exact HTTP status/message is displayed in authNotice
       });
     }
   }, [accessToken, linkedFileId, ledger, isLoadingFile, pullSharedFile]);
+
+  const handleRetryLoadFile = async () => {
+    const token = getAccessToken() || accessToken;
+    if (!token || !linkedFileId) {
+      handleAuthExpired();
+      return;
+    }
+    await pullSharedFile(linkedFileId, token).catch(() => {
+      // Exact HTTP status/message is displayed in authNotice
+    });
+  };
 
   const handleGoogleSignIn = async (mode?: AuthProviderMode) => {
     setIsSigningIn(true);
@@ -204,6 +223,7 @@ export default function App() {
       setGoogleUser(result.user);
       setAccessToken(result.accessToken);
       if (linkedFileId) {
+        lastAutoPullKeyRef.current = `${result.accessToken.slice(0, 12)}::${linkedFileId}`;
         await pullSharedFile(linkedFileId, result.accessToken);
       }
     } catch (err) {
@@ -436,10 +456,12 @@ export default function App() {
           autoLinkedFromUrl={autoLinkedFromUrl}
           ledger={ledger}
           isSigningIn={isSigningIn}
+          isLoadingFile={isLoadingFile}
           notice={authNotice}
           onGoogleSignIn={handleGoogleSignIn}
           onGoogleSignOut={handleSignOut}
           onLinkFileId={handleLinkFileId}
+          onRetryLoadFile={handleRetryLoadFile}
           onCreateEmptyLedger={handleCreateEmptyLedger}
           onChangeFile={handleSwitchFile}
           onActivateFirstLoginMember={handleActivateFirstLoginMember}

@@ -337,11 +337,80 @@ export function normalizeLedgerData(raw: unknown): KinLedgerData {
 
 export class DriveApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  apiReason?: string;
+  rawMessage?: string;
+
+  constructor(message: string, status: number, apiReason?: string, rawMessage?: string) {
     super(message);
     this.name = 'DriveApiError';
     this.status = status;
+    this.apiReason = apiReason;
+    this.rawMessage = rawMessage;
   }
+}
+
+async function buildDriveApiError(
+  res: Response,
+  operation: string,
+  fileId?: string
+): Promise<DriveApiError> {
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    rawText = '';
+  }
+
+  let apiMessage = res.statusText || 'Request failed';
+  let apiReason: string | undefined;
+
+  if (rawText.trim()) {
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: {
+          message?: string;
+          status?: string;
+          errors?: Array<{ reason?: string; message?: string }>;
+        };
+      };
+      if (parsed?.error?.message) {
+        apiMessage = parsed.error.message;
+      }
+      if (parsed?.error?.errors?.[0]?.reason) {
+        apiReason = parsed.error.errors[0].reason;
+      } else if (parsed?.error?.status) {
+        apiReason = parsed.error.status;
+      }
+    } catch {
+      apiMessage = rawText.trim().slice(0, 220);
+    }
+  }
+
+  const reasonSuffix = apiReason ? ` [${apiReason}]` : '';
+  let guidance = '';
+  if (res.status === 401) {
+    guidance = 'Token expired or invalid — sign in with Google again.';
+  } else if (res.status === 403) {
+    guidance =
+      'Permission denied — ensure the file is shared with this Google account and that Google Drive access was granted.';
+  } else if (res.status === 404) {
+    guidance =
+      'File not found — verify the File ID and confirm this Google account has access to the shared file.';
+  }
+
+  const formattedMessage = `HTTP ${res.status}${reasonSuffix} during ${operation}: ${apiMessage}${
+    guidance ? ` (${guidance})` : ''
+  }`;
+
+  console.error('[KinLedger Drive]', {
+    operation,
+    fileId,
+    status: res.status,
+    apiReason,
+    apiMessage,
+  });
+
+  return new DriveApiError(formattedMessage, res.status, apiReason, apiMessage);
 }
 
 export interface DriveFileSummary {
@@ -356,15 +425,14 @@ export async function listAccessibleJsonFiles(accessToken: string): Promise<Driv
     fields: 'files(id,name,modifiedTime)',
     orderBy: 'modifiedTime desc',
     pageSize: '25',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
   });
   const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new DriveApiError('Google Drive session expired. Please sign in again.', 401);
-    }
-    throw new DriveApiError(`Could not list Google Drive files (${res.status}).`, res.status);
+    throw await buildDriveApiError(res, 'list files');
   }
   const data = await res.json();
   return Array.isArray(data.files) ? data.files : [];
@@ -375,25 +443,18 @@ export async function fetchDriveFileMetadata(
   accessToken: string
 ): Promise<DriveFileSummary> {
   if (!isValidDriveFileId(fileId)) {
-    throw new DriveApiError('Invalid Google Drive File ID format.', 400);
+    throw new DriveApiError('HTTP 400: Invalid Google Drive File ID format.', 400);
   }
   const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,modifiedTime`,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}?fields=id,name,modifiedTime&supportsAllDrives=true`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
     }
   );
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new DriveApiError('Google Drive session expired. Please sign in again.', 401);
-    }
-    if (res.status === 404 || res.status === 403) {
-      throw new DriveApiError(
-        'File not accessible with your current Google Drive permission. Verify the File ID and ensure the file is shared with your Google account.',
-        res.status
-      );
-    }
-    throw new DriveApiError(`Failed to inspect Drive file (${res.status}).`, res.status);
+    throw await buildDriveApiError(res, 'fetch metadata', fileId);
   }
   return res.json();
 }
@@ -403,10 +464,12 @@ export async function pullLedgerFromDrive(
   accessToken: string
 ): Promise<KinLedgerData> {
   if (!isValidDriveFileId(fileId)) {
-    throw new DriveApiError('Invalid Google Drive File ID.', 400);
+    throw new DriveApiError('HTTP 400: Invalid Google Drive File ID format.', 400);
   }
   const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}?alt=media&supportsAllDrives=true`,
     {
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -416,16 +479,7 @@ export async function pullLedgerFromDrive(
   );
 
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new DriveApiError('Your Google Drive session expired. Please sign in again.', 401);
-    }
-    if (res.status === 404 || res.status === 403) {
-      throw new DriveApiError(
-        'Unable to read this KinLedger file from Google Drive. Make sure the file ID is correct and accessible to this app.',
-        res.status
-      );
-    }
-    throw new DriveApiError(`Google Drive download failed (${res.status}).`, res.status);
+    throw await buildDriveApiError(res, 'read shared KinLedger JSON', fileId);
   }
 
   const text = await res.text();
@@ -433,7 +487,10 @@ export async function pullLedgerFromDrive(
   try {
     parsed = text.trim() ? JSON.parse(text) : {};
   } catch {
-    throw new DriveApiError('The linked Google Drive file does not contain valid JSON.', 422);
+    throw new DriveApiError(
+      'HTTP 422: The linked Google Drive file returned non-JSON content. Confirm the File ID points to a KinLedger JSON file.',
+      422
+    );
   }
 
   const normalized = normalizeLedgerData(parsed);
@@ -469,7 +526,9 @@ export async function pushLedgerWithMerge(
 
   // Step 3: Push merged JSON directly back to Google Drive
   const uploadRes = await fetch(
-    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`,
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}?uploadType=media&supportsAllDrives=true`,
     {
       method: 'PATCH',
       headers: {
@@ -481,10 +540,7 @@ export async function pushLedgerWithMerge(
   );
 
   if (!uploadRes.ok) {
-    if (uploadRes.status === 401) {
-      throw new DriveApiError('Google Drive session expired before saving. Please sign in again.', 401);
-    }
-    throw new DriveApiError(`Could not save changes to Google Drive (${uploadRes.status}).`, uploadRes.status);
+    throw await buildDriveApiError(uploadRes, 'save changes to Google Drive', fileId);
   }
 
   saveCachedLedger(merged);
@@ -564,7 +620,7 @@ export async function createEmptyLedgerOnDrive(
     `--${boundary}--`;
 
   const res = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name',
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name&supportsAllDrives=true',
     {
       method: 'POST',
       headers: {
@@ -576,15 +632,12 @@ export async function createEmptyLedgerOnDrive(
   );
 
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new DriveApiError('Google Drive session expired. Please sign in again.', 401);
-    }
-    throw new DriveApiError(`Could not create KinLedger file on Google Drive (${res.status}).`, res.status);
+    throw await buildDriveApiError(res, 'create KinLedger file');
   }
 
   const created = await res.json();
   if (!created?.id) {
-    throw new DriveApiError('Google Drive did not return a file ID for the new ledger.', 500);
+    throw new DriveApiError('HTTP 500: Google Drive did not return a file ID for the new ledger.', 500);
   }
 
   saveLinkedFileId(created.id);
