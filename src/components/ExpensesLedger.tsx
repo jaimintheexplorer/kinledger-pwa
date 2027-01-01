@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   History,
   Pencil,
   Plus,
@@ -10,24 +11,26 @@ import {
 } from 'lucide-react';
 import {
   AuditLogEntry,
-  Expense,
-  ExpenseScope,
-  JOINT_ACCOUNT_ID,
-  KinLedgerData,
-  Member,
+  CategoryScope,
+  HouseholdMember,
+  PAYMENT_SOURCE_JOINT_POOL,
+  PaymentMethod,
   PendingDriveWrite,
+  Transaction,
+  WorkspaceSnapshot,
+  nowUtcIso,
 } from '../types/kinledger';
-import { formatCurrency, getCurrentMonthISO } from '../utils/finance';
+import { buildCategoryMap, formatCurrency, getCurrentMonthISO } from '../utils/finance';
 import { generateId } from '../utils/crypto';
 
 interface ExpensesLedgerProps {
-  ledger: KinLedgerData;
-  activeMember: Member;
+  workspace: WorkspaceSnapshot;
+  activeMember: HouseholdMember;
   selectedMonth: string;
   onSelectMonth: (month: string) => void;
   onRequestDriveWrite: (write: PendingDriveWrite) => void;
   onAddExpense: () => void;
-  onEditExpense: (expense: Expense) => void;
+  onEditTransaction: (tx: Transaction) => void;
 }
 
 const MONTH_NAMES = [
@@ -35,159 +38,178 @@ const MONTH_NAMES = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
+const PAYMENT_METHOD_SHORT: Record<PaymentMethod, string> = {
+  AUTO_PAY: 'Auto Pay',
+  DEBIT_CARD: 'Debit',
+  CREDIT_CARD: 'Credit',
+  CASH: 'Cash',
+  BANK_TRANSFER: 'Bank Transfer',
+};
+
 export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
-  ledger,
+  workspace,
   activeMember,
   selectedMonth,
   onSelectMonth,
   onRequestDriveWrite,
   onAddExpense,
-  onEditExpense,
+  onEditTransaction,
 }) => {
-  const [scopeFilter, setScopeFilter] = useState<'ALL' | ExpenseScope>('ALL');
+  const { currencyCode, currencySymbol } = workspace.settings;
+  const fmt = (val: number) => formatCurrency(val, currencyCode, currencySymbol);
+
+  const [scopeFilter, setScopeFilter] = useState<'ALL' | CategoryScope>('ALL');
   const [showDeleted, setShowDeleted] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [historyExpense, setHistoryExpense] = useState<Expense | null>(null);
+  const [historyTx, setHistoryTx] = useState<Transaction | null>(null);
 
   const [selectedYearNum, selectedMonthNum] = useMemo(() => {
     const parts = selectedMonth.split('-');
     return [Number(parts[0]) || Number(getCurrentMonthISO().slice(0, 4)), Number(parts[1]) || 1];
   }, [selectedMonth]);
 
+  const categoryMap = useMemo(() => buildCategoryMap(workspace), [workspace]);
+
   const availableYears = useMemo(() => {
     const years = new Set<number>();
     const currentY = Number(getCurrentMonthISO().slice(0, 4));
     years.add(currentY);
     years.add(selectedYearNum);
-    for (const e of ledger.expenses) {
-      const y = Number(e.date.slice(0, 4));
+    for (const tx of workspace.transactions) {
+      const y = Number(tx.monthKey.slice(0, 4));
       if (y >= 2000 && y <= 2100) years.add(y);
     }
     return Array.from(years).sort((a, b) => b - a);
-  }, [ledger.expenses, selectedYearNum]);
+  }, [workspace.transactions, selectedYearNum]);
 
-  const memberNameById = useMemo(() => {
+  const payerNameById = useMemo(() => {
     const map = new Map<string, string>();
-    map.set(JOINT_ACCOUNT_ID, 'Joint Account');
-    for (const m of ledger.members) {
+    map.set(PAYMENT_SOURCE_JOINT_POOL, 'Joint Pool');
+    for (const m of workspace.members) {
       map.set(m.id, m.name);
     }
     return map;
-  }, [ledger.members]);
+  }, [workspace.members]);
 
-  const filteredExpenses = useMemo(() => {
+  const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return ledger.expenses
-      .filter((e) => {
-        if (!e.date.startsWith(selectedMonth)) return false;
-        if (!showDeleted && e.isDeleted) return false;
-        if (scopeFilter !== 'ALL' && e.scope !== scopeFilter) return false;
+    return workspace.transactions
+      .filter((tx) => {
+        if (tx.monthKey !== selectedMonth) return false;
+        if (!showDeleted && tx.isDeleted) return false;
+        const cat = categoryMap.get(tx.categoryId);
+        if (scopeFilter !== 'ALL') {
+          if (!cat || cat.scope !== scopeFilter) return false;
+        }
         if (q) {
-          const hay = `${e.description} ${e.category} ${e.notes || ''} ${
-            memberNameById.get(e.paidByMemberId) || ''
-          }`.toLowerCase();
+          const hay = `${tx.description} ${cat?.name || tx.categoryId} ${tx.remark || ''} ${
+            payerNameById.get(tx.paymentSourceId) || tx.paymentSourceId
+          } ${tx.paymentMethod}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       })
       .sort((a, b) => {
         if (b.date !== a.date) return b.date.localeCompare(a.date);
-        return b.updatedAt.localeCompare(a.updatedAt);
+        return (b.lastModifiedAt || '').localeCompare(a.lastModifiedAt || '');
       });
-  }, [ledger.expenses, selectedMonth, showDeleted, scopeFilter, searchQuery, memberNameById]);
+  }, [
+    workspace.transactions,
+    selectedMonth,
+    showDeleted,
+    scopeFilter,
+    searchQuery,
+    categoryMap,
+    payerNameById,
+  ]);
 
   const activeTotal = useMemo(
-    () => filteredExpenses.filter((e) => !e.isDeleted).reduce((s, e) => s + e.amount, 0),
-    [filteredExpenses]
+    () => filteredTransactions.filter((t) => !t.isDeleted).reduce((s, t) => s + t.amount, 0),
+    [filteredTransactions]
   );
 
   const deletedCountInMonth = useMemo(
-    () => ledger.expenses.filter((e) => e.date.startsWith(selectedMonth) && e.isDeleted).length,
-    [ledger.expenses, selectedMonth]
+    () => workspace.transactions.filter((t) => t.monthKey === selectedMonth && t.isDeleted).length,
+    [workspace.transactions, selectedMonth]
   );
 
-  const handleSoftDelete = (expense: Expense) => {
-    const nowIso = new Date().toISOString();
+  const handleSoftDelete = (tx: Transaction) => {
+    const cat = categoryMap.get(tx.categoryId);
+    const catLabel = cat?.name || tx.categoryId;
     onRequestDriveWrite({
-      title: 'Soft-Delete Expense',
+      title: 'Soft-Delete Transaction',
       description:
-        'This marks the expense as deleted in Google Drive while preserving its full history so you can restore it anytime.',
+        'Marks this transaction as deleted (isDeleted: true) in kinledger_workspace.json while preserving its audit trail.',
       details: [
-        `${expense.description || expense.category} · ${formatCurrency(expense.amount, ledger.currency)}`,
-        `Date: ${expense.date} · Scope: ${expense.scope === 'JOINT' ? 'Joint' : 'Personal'}`,
+        `${tx.description || catLabel} · ${fmt(tx.amount)}`,
+        `Date: ${tx.date} · Category: ${catLabel}`,
       ],
       confirmLabel: 'Soft-Delete',
       destructive: true,
       mutate: (remote) => {
-        const before = remote.expenses.find((x) => x.id === expense.id) || expense;
-        const after: Expense = {
+        const nowUtc = nowUtcIso();
+        const before = remote.transactions.find((x) => x.id === tx.id) || tx;
+        const after: Transaction = {
           ...before,
           isDeleted: true,
-          deletedAt: nowIso,
-          deletedBy: activeMember.email,
-          updatedAt: nowIso,
+          lastModifiedBy: activeMember.id,
+          lastModifiedByName: activeMember.name,
+          lastModifiedAt: nowUtc,
         };
         const audit: AuditLogEntry = {
           id: generateId('aud'),
-          timestamp: nowIso,
-          actorEmail: activeMember.email,
+          timestamp: nowUtc,
+          actorId: activeMember.id,
           actorName: activeMember.name,
-          action: 'EXPENSE_SOFT_DELETED',
-          entityType: 'EXPENSE',
-          entityId: expense.id,
-          summary: `Soft-deleted ${expense.category} expense (${formatCurrency(
-            expense.amount,
-            remote.currency
-          )}) on ${expense.date}`,
-          before: { ...before },
-          after: { ...after },
+          entityType: 'TRANSACTION',
+          entityId: tx.id,
+          entitySummary: `${tx.description || catLabel} (${fmt(tx.amount)})`,
+          action: 'DELETE',
+          changes: [{ field: 'isDeleted', oldValue: 'false', newValue: 'true' }],
+          note: '',
         };
         return {
           ...remote,
-          expenses: remote.expenses.map((x) => (x.id === expense.id ? after : x)),
+          transactions: remote.transactions.map((x) => (x.id === tx.id ? after : x)),
           auditLogs: [audit, ...remote.auditLogs],
         };
       },
     });
   };
 
-  const handleRestore = (expense: Expense) => {
-    const nowIso = new Date().toISOString();
+  const handleRestore = (tx: Transaction) => {
+    const cat = categoryMap.get(tx.categoryId);
+    const catLabel = cat?.name || tx.categoryId;
     onRequestDriveWrite({
-      title: 'Restore Deleted Expense',
-      description: 'Restore this expense back into active household totals and record an audit entry.',
-      details: [
-        `${expense.description || expense.category} · ${formatCurrency(expense.amount, ledger.currency)}`,
-        `Date: ${expense.date}`,
-      ],
-      confirmLabel: 'Restore Expense',
+      title: 'Restore Deleted Transaction',
+      description: 'Restores this transaction (isDeleted: false) into active totals in Google Drive.',
+      details: [`${tx.description || catLabel} · ${fmt(tx.amount)}`, `Date: ${tx.date}`],
+      confirmLabel: 'Restore',
       mutate: (remote) => {
-        const before = remote.expenses.find((x) => x.id === expense.id) || expense;
-        const after: Expense = {
+        const nowUtc = nowUtcIso();
+        const before = remote.transactions.find((x) => x.id === tx.id) || tx;
+        const after: Transaction = {
           ...before,
           isDeleted: false,
-          deletedAt: null,
-          deletedBy: null,
-          updatedAt: nowIso,
+          lastModifiedBy: activeMember.id,
+          lastModifiedByName: activeMember.name,
+          lastModifiedAt: nowUtc,
         };
         const audit: AuditLogEntry = {
           id: generateId('aud'),
-          timestamp: nowIso,
-          actorEmail: activeMember.email,
+          timestamp: nowUtc,
+          actorId: activeMember.id,
           actorName: activeMember.name,
-          action: 'EXPENSE_RESTORED',
-          entityType: 'EXPENSE',
-          entityId: expense.id,
-          summary: `Restored ${expense.category} expense (${formatCurrency(
-            expense.amount,
-            remote.currency
-          )}) on ${expense.date}`,
-          before: { ...before },
-          after: { ...after },
+          entityType: 'TRANSACTION',
+          entityId: tx.id,
+          entitySummary: `${tx.description || catLabel} (${fmt(tx.amount)})`,
+          action: 'RESTORE',
+          changes: [{ field: 'isDeleted', oldValue: 'true', newValue: 'false' }],
+          note: '',
         };
         return {
           ...remote,
-          expenses: remote.expenses.map((x) => (x.id === expense.id ? after : x)),
+          transactions: remote.transactions.map((x) => (x.id === tx.id ? after : x)),
           auditLogs: [audit, ...remote.auditLogs],
         };
       },
@@ -195,11 +217,11 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
   };
 
   const historyEntries = useMemo(() => {
-    if (!historyExpense) return [];
-    return ledger.auditLogs
-      .filter((a) => a.entityId === historyExpense.id)
-      .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-  }, [historyExpense, ledger.auditLogs]);
+    if (!historyTx) return [];
+    return workspace.auditLogs
+      .filter((a) => a.entityId === historyTx.id)
+      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+  }, [historyTx, workspace.auditLogs]);
 
   return (
     <div className="space-y-4">
@@ -252,7 +274,7 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search description, category, payer…"
+            placeholder="Search description, category, source…"
             className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A22] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
           />
         </div>
@@ -288,19 +310,19 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
             <span>Deleted ({deletedCountInMonth})</span>
           </label>
           <span className="font-numeric text-sm font-bold text-slate-900 dark:text-slate-100">
-            {formatCurrency(activeTotal, ledger.currency)}
+            {fmt(activeTotal)}
           </span>
         </div>
       </div>
 
-      {/* Expense List */}
-      {filteredExpenses.length === 0 ? (
+      {/* Transactions List */}
+      {filteredTransactions.length === 0 ? (
         <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-8 text-center">
           <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            No expenses found for {MONTH_NAMES[selectedMonthNum - 1]} {selectedYearNum}
+            No transactions found for {MONTH_NAMES[selectedMonthNum - 1]} {selectedYearNum}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Log an expense with the + button below or switch months to inspect prior history.
+            Tap + below to log a transaction or switch months to inspect prior history.
           </p>
           <button
             type="button"
@@ -313,81 +335,103 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
         </div>
       ) : (
         <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-          {filteredExpenses.map((exp) => {
-            const payerName = memberNameById.get(exp.paidByMemberId) || 'Member';
+          {filteredTransactions.map((tx) => {
+            const cat = categoryMap.get(tx.categoryId);
+            const payerName = payerNameById.get(tx.paymentSourceId) || tx.paymentSourceId;
             return (
               <div
-                key={exp.id}
+                key={tx.id}
                 className={`p-4 flex items-center justify-between gap-3 ${
-                  exp.isDeleted ? 'opacity-65 bg-slate-50/80 dark:bg-slate-900/40' : ''
+                  tx.isDeleted ? 'opacity-65 bg-slate-50/80 dark:bg-slate-900/40' : ''
                 }`}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span
                       className={`text-sm font-semibold truncate ${
-                        exp.isDeleted
+                        tx.isDeleted
                           ? 'line-through text-slate-500 dark:text-slate-400'
                           : 'text-slate-900 dark:text-slate-100'
                       }`}
                     >
-                      {exp.description || exp.category}
+                      {tx.description || cat?.name || tx.categoryId}
                     </span>
+                    {tx.status !== 'PAID' && (
+                      <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60">
+                        {tx.status}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                    <span>{exp.category}</span>
+                    {cat ? (
+                      <>
+                        <span>{cat.name}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{cat.scope === 'JOINT' ? 'Joint' : 'Personal'}</span>
+                      </>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                        <AlertTriangle className="w-3 h-3" />
+                        Missing category ({tx.categoryId})
+                      </span>
+                    )}
                     <span aria-hidden="true">·</span>
-                    <span>{exp.scope === 'JOINT' ? 'Joint' : 'Personal'}</span>
+                    <span>{payerName}</span>
                     <span aria-hidden="true">·</span>
-                    <span>Paid by {payerName}</span>
+                    <span>{PAYMENT_METHOD_SHORT[tx.paymentMethod] || tx.paymentMethod}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-numeric">{exp.date}</span>
-                    {exp.isDeleted && (
+                    <span className="font-numeric">{tx.date}</span>
+                    {tx.isDeleted && (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="text-rose-700 dark:text-rose-400 font-medium">Deleted</span>
                       </>
                     )}
                   </div>
+                  {tx.remark && (
+                    <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {tx.remark}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
                   <span
                     className={`font-numeric text-sm font-bold mr-1.5 ${
-                      exp.isDeleted
+                      tx.isDeleted
                         ? 'line-through text-slate-400'
                         : 'text-slate-900 dark:text-slate-100'
                     }`}
                   >
-                    {formatCurrency(exp.amount, ledger.currency)}
+                    {fmt(tx.amount)}
                   </span>
 
                   <button
                     type="button"
-                    onClick={() => setHistoryExpense(exp)}
+                    onClick={() => setHistoryTx(tx)}
                     className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                    aria-label={`View audit history for ${exp.description || exp.category}`}
+                    aria-label={`View audit history for ${tx.description || tx.id}`}
                     title="Audit history"
                   >
                     <History className="w-4 h-4" />
                   </button>
 
-                  {!exp.isDeleted ? (
+                  {!tx.isDeleted ? (
                     <>
                       <button
                         type="button"
-                        onClick={() => onEditExpense(exp)}
+                        onClick={() => onEditTransaction(tx)}
                         className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                        aria-label={`Edit ${exp.description || exp.category}`}
+                        aria-label={`Edit ${tx.description || tx.id}`}
                         title="Edit"
                       >
                         <Pencil className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleSoftDelete(exp)}
+                        onClick={() => handleSoftDelete(tx)}
                         className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition"
-                        aria-label={`Soft-delete ${exp.description || exp.category}`}
+                        aria-label={`Soft-delete ${tx.description || tx.id}`}
                         title="Soft-delete"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -396,7 +440,7 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => handleRestore(exp)}
+                      onClick={() => handleRestore(tx)}
                       className="min-h-[40px] px-2.5 rounded-xl inline-flex items-center gap-1 text-xs font-semibold text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 transition"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
@@ -410,8 +454,8 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
         </div>
       )}
 
-      {/* Per-Expense Before/After Audit Trail Popup */}
-      {historyExpense && (
+      {/* Per-Transaction FieldDiff Audit Trail Popup */}
+      {historyTx && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
@@ -422,15 +466,15 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
             <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <h3 id="expense-audit-title" className="text-base font-bold text-slate-900 dark:text-slate-100 truncate">
-                  Audit Trail · {historyExpense.description || historyExpense.category}
+                  Audit Trail · {historyTx.description || historyTx.id}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-numeric mt-0.5">
-                  ID: {historyExpense.id}
+                  ID: {historyTx.id} · Created by {historyTx.createdByName || historyTx.createdBy || 'Unknown'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setHistoryExpense(null)}
+                onClick={() => setHistoryTx(null)}
                 className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                 aria-label="Close audit trail"
               >
@@ -441,7 +485,7 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
             <div className="p-5 overflow-y-auto space-y-3">
               {historyEntries.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400 text-center py-6">
-                  No before/after audit entries were recorded for this item yet.
+                  No audit log entries were recorded for this transaction yet.
                 </p>
               ) : (
                 historyEntries.map((entry) => (
@@ -451,30 +495,33 @@ export const ExpensesLedger: React.FC<ExpensesLedgerProps> = ({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        {entry.action.replace(/_/g, ' ')}
+                        {entry.action} · {entry.entitySummary}
                       </span>
                       <span className="font-numeric text-[11px] text-slate-500 dark:text-slate-400">
-                        {new Date(entry.timestamp).toLocaleString()}
+                        {entry.timestamp ? new Date(entry.timestamp).toLocaleString() : '—'}
                       </span>
                     </div>
-                    <p className="text-slate-600 dark:text-slate-300">{entry.summary}</p>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      By {entry.actorName} ({entry.actorEmail})
+                      By {entry.actorName || entry.actorId}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-2.5">
-                        <div className="font-semibold text-slate-500 dark:text-slate-400 mb-1">Before</div>
-                        <pre className="font-numeric text-[11px] text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-all">
-                          {entry.before ? JSON.stringify(entry.before, null, 2) : 'None (created)'}
-                        </pre>
+                    {entry.changes.length > 0 && (
+                      <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-2.5 space-y-1">
+                        {entry.changes.map((diff, idx) => (
+                          <div key={idx} className="font-numeric text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                            <span className="font-semibold">{diff.field}:</span>{' '}
+                            <span className="text-slate-500">{diff.oldValue || '∅'}</span> →{' '}
+                            <span className="text-teal-700 dark:text-teal-400 font-semibold">
+                              {diff.newValue || '∅'}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                      <div className="rounded-xl bg-teal-50/50 dark:bg-teal-950/30 p-2.5">
-                        <div className="font-semibold text-teal-800 dark:text-teal-300 mb-1">After</div>
-                        <pre className="font-numeric text-[11px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all">
-                          {entry.after ? JSON.stringify(entry.after, null, 2) : 'None'}
-                        </pre>
+                    )}
+                    {entry.note && (
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                        Note: {entry.note}
                       </div>
-                    </div>
+                    )}
                   </div>
                 ))
               )}

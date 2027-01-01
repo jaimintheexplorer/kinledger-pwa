@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Eye,
@@ -15,7 +16,11 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { KinLedgerData, Member } from '../types/kinledger';
+import {
+  DRIVE_WORKSPACE_FILENAME,
+  HouseholdMember,
+  WorkspaceSnapshot,
+} from '../types/kinledger';
 import {
   AuthProviderMode,
   GoogleSessionUser,
@@ -35,7 +40,8 @@ interface AuthGateProps {
   accessToken: string | null;
   linkedFileId: string | null;
   autoLinkedFromUrl: boolean;
-  ledger: KinLedgerData | null;
+  workspace: WorkspaceSnapshot | null;
+  schemaWarnings: string[];
   isSigningIn: boolean;
   isLoadingFile: boolean;
   notice: string | null;
@@ -43,10 +49,10 @@ interface AuthGateProps {
   onGoogleSignOut: () => Promise<void>;
   onLinkFileId: (fileId: string) => Promise<void>;
   onRetryLoadFile: () => Promise<void>;
-  onCreateEmptyLedger: (householdName: string, currency: string) => Promise<void>;
+  onCreateEmptyWorkspace: (currencyCode: string) => Promise<void>;
   onChangeFile: () => void;
-  onActivateFirstLoginMember: (member: Member, passwordHash: string) => Promise<void>;
-  onMemberAuthenticated: (member: Member, keepLoggedIn: boolean) => void;
+  onActivateFirstLoginMember: (member: HouseholdMember, passwordHash: string) => Promise<void>;
+  onMemberAuthenticated: (member: HouseholdMember, keepLoggedIn: boolean) => void;
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({
@@ -55,7 +61,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   accessToken,
   linkedFileId,
   autoLinkedFromUrl,
-  ledger,
+  workspace,
+  schemaWarnings,
   isSigningIn,
   isLoadingFile,
   notice,
@@ -63,7 +70,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onGoogleSignOut,
   onLinkFileId,
   onRetryLoadFile,
-  onCreateEmptyLedger,
+  onCreateEmptyWorkspace,
   onChangeFile,
   onActivateFirstLoginMember,
   onMemberAuthenticated,
@@ -74,14 +81,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [driveFiles, setDriveFiles] = useState<DriveFileSummary[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [showCreateEmpty, setShowCreateEmpty] = useState(false);
-  const [newHouseholdName, setNewHouseholdName] = useState('');
   const [newCurrency, setNewCurrency] = useState('USD');
   const [creatingFile, setCreatingFile] = useState(false);
   const [connectingFile, setConnectingFile] = useState(false);
 
   // Member login / first-login invite state
   const [emailInput, setEmailInput] = useState('');
-  const [matchedMember, setMatchedMember] = useState<Member | null>(null);
+  const [matchedMember, setMatchedMember] = useState<HouseholdMember | null>(null);
   const [loginPassword, setLoginPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -90,16 +96,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [memberError, setMemberError] = useState<string | null>(null);
   const [verifyingMember, setVerifyingMember] = useState(false);
 
-  // Pre-fill email if Google user email matches a ledger member
+  // Pre-fill email if Google user email matches an active workspace member
   useEffect(() => {
-    if (stage === 'member_login' && ledger && googleUser?.email && !emailInput) {
+    if (stage === 'member_login' && workspace && googleUser?.email && !emailInput) {
       const targetEmail = googleUser.email.trim().toLowerCase();
-      const match = ledger.members.find(
-        (m) =>
-          Boolean(m.email) &&
-          m.email.trim().toLowerCase() === targetEmail &&
-          m.inviteStatus !== 'RECORD_ONLY' &&
-          m.inviteStatus !== 'DISABLED'
+      const match = workspace.members.find(
+        (m) => m.isActive && Boolean(m.email) && m.email.trim().toLowerCase() === targetEmail
       );
       if (match) {
         setEmailInput(match.email);
@@ -108,17 +110,17 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setEmailInput(googleUser.email);
       }
     }
-  }, [stage, ledger, googleUser?.email]);
+  }, [stage, workspace, googleUser?.email, emailInput]);
 
-  // Keep matchedMember fresh if ledger updates
+  // Keep matchedMember fresh if workspace updates from Drive
   useEffect(() => {
-    if (matchedMember && ledger) {
-      const updated = ledger.members.find((m) => m.id === matchedMember.id);
+    if (matchedMember && workspace) {
+      const updated = workspace.members.find((m) => m.id === matchedMember.id);
       if (updated) setMatchedMember(updated);
     }
-  }, [ledger]);
+  }, [workspace, matchedMember]);
 
-  // Fetch accessible drive.file JSON files when entering select_file stage
+  // Fetch accessible Drive JSON files when entering select_file stage
   useEffect(() => {
     if (stage === 'select_file' && accessToken) {
       let active = true;
@@ -162,7 +164,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setFileError(null);
     setCreatingFile(true);
     try {
-      await onCreateEmptyLedger(newHouseholdName.trim() || 'KinLedger Household', newCurrency);
+      await onCreateEmptyWorkspace(newCurrency);
     } catch (err) {
       setFileError(err instanceof Error ? err.message : 'Could not create file in Google Drive.');
     } finally {
@@ -173,29 +175,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const handleEmailLookup = (e: React.FormEvent) => {
     e.preventDefault();
     setMemberError(null);
-    if (!ledger) return;
+    if (!workspace) return;
     const cleaned = emailInput.trim().toLowerCase();
     if (!cleaned) {
       setMemberError('Enter your invited household email address.');
       return;
     }
-    const found = ledger.members.find(
+    const found = workspace.members.find(
       (m) => Boolean(m.email) && m.email.trim().toLowerCase() === cleaned
     );
     if (!found) {
       setMemberError(
-        'No household member matches that email in the linked KinLedger file. Check the address or ask your household admin to invite you.'
+        'No household member matches that email in the linked kinledger_workspace.json file. Record-only members without an email cannot sign in until an admin adds their email.'
       );
       return;
     }
-    if (found.inviteStatus === 'DISABLED') {
-      setMemberError('This member profile has been disabled by the household admin.');
-      return;
-    }
-    if (found.inviteStatus === 'RECORD_ONLY' && found.passwordHash == null) {
-      setMemberError(
-        'This member is currently record-only and has not been invited to sign in yet. Ask a household admin to send an invite.'
-      );
+    if (!found.isActive) {
+      setMemberError('This member profile is currently inactive in the workspace.');
       return;
     }
     setMatchedMember(found);
@@ -270,7 +266,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             KinLedger
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-            Zero-backend household ledger synced directly with Google Drive
+            Direct Google Drive companion for {DRIVE_WORKSPACE_FILENAME}
           </p>
         </div>
 
@@ -281,7 +277,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               Connect Google Drive
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-              Sign in with Google to read and update your shared KinLedger JSON file directly from your browser. No household data is hosted or stored on any external server.
+              Sign in with Google to read and merge changes directly with your shared{' '}
+              <span className="font-numeric text-xs">{DRIVE_WORKSPACE_FILENAME}</span> file. No household data is hosted on any external server or cached locally.
             </p>
 
             {linkedFileId && (
@@ -289,7 +286,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-teal-700 dark:text-teal-400" />
                 <div>
                   <span className="font-semibold">
-                    {autoLinkedFromUrl ? 'Shared ledger linked from invite URL' : 'Linked ledger ready'}
+                    {autoLinkedFromUrl ? 'Shared workspace linked from invite URL' : 'Linked workspace ready'}
                   </span>
                   <div className="font-numeric text-[11px] opacity-80 truncate max-w-[260px] mt-0.5">
                     File ID: {linkedFileId}
@@ -299,7 +296,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             )}
 
             {notice && (
-              <div className="mt-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+              <div className="mt-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 break-words">
                 {notice}
               </div>
             )}
@@ -339,7 +336,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <div className="mt-4 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-3 border-t border-slate-100 dark:border-slate-800/80">
               <span className="inline-flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-                Google Drive access for shared ledgers
+                Google Drive access for shared workspaces
               </span>
               {!hasCustomGisClientId() && (
                 <button
@@ -359,13 +356,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
         )}
 
-        {/* STAGE 2: Select / Paste Shared File ID (only shown if no fileId in URL or localStorage) */}
+        {/* STAGE 2: Select / Paste Shared File ID */}
         {stage === 'select_file' && (
           <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-6 shadow-xs">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                  Link Shared Ledger File
+                  Link Shared Workspace File
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[230px]">
                   Signed in as {googleUser?.email || googleUser?.displayName}
@@ -406,7 +403,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   </div>
 
                   {fileError && (
-                    <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+                    <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 break-words">
                       {fileError}
                     </div>
                   )}
@@ -423,7 +420,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       </>
                     ) : (
                       <>
-                        <span>Connect Ledger</span>
+                        <span>Connect Workspace</span>
                         <ArrowRight className="w-4 h-4" />
                       </>
                     )}
@@ -434,14 +431,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 <div className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800">
                   <div className="flex items-center justify-between mb-2.5">
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Accessible KinLedger Files
+                      Accessible Workspace Files
                     </span>
                     {loadingFiles && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />}
                   </div>
 
                   {!loadingFiles && driveFiles.length === 0 ? (
                     <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                      No JSON files were returned for this app yet. Paste the File ID from your Android KinLedger share link above, or initialize a new empty ledger file in Google Drive.
+                      No <span className="font-numeric">{DRIVE_WORKSPACE_FILENAME}</span> files were found yet. Paste the File ID from your Android KinLedger share link above, or create a new empty workspace in Google Drive.
                     </p>
                   ) : (
                     <div className="space-y-1.5 max-h-44 overflow-y-auto">
@@ -480,31 +477,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     className="w-full min-h-[44px] rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900 flex items-center justify-center gap-2 transition"
                   >
                     <FolderPlus className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                    <span>Start a new empty KinLedger file on Google Drive</span>
+                    <span>Create new {DRIVE_WORKSPACE_FILENAME} on Google Drive</span>
                   </button>
                 </div>
               </>
             ) : (
               <form onSubmit={handleCreateSubmit} className="mt-5 space-y-3.5">
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Creates a brand-new, empty KinLedger JSON file in your Google Drive with only your account listed as founding admin (zero sample entries).
+                  Creates a brand-new, empty Schema v6{' '}
+                  <span className="font-numeric">{DRIVE_WORKSPACE_FILENAME}</span> in Google Drive with only your account listed as founding Admin (zero hardcoded sample data or categories).
                 </p>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Household Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newHouseholdName}
-                    onChange={(e) => setNewHouseholdName(e.target.value)}
-                    placeholder="e.g., Household Ledger"
-                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Currency Code
+                    Workspace Currency
                   </label>
                   <select
                     value={newCurrency}
@@ -517,11 +502,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     <option value="CAD">CAD ($)</option>
                     <option value="AUD">AUD ($)</option>
                     <option value="INR">INR (₹)</option>
+                    <option value="JPY">JPY (¥)</option>
                   </select>
                 </div>
 
                 {fileError && (
-                  <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+                  <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 break-words">
                     {fileError}
                   </div>
                 )}
@@ -556,12 +542,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               }`}
             />
             <h2 className="mt-4 text-base font-bold text-slate-900 dark:text-slate-100">
-              {notice && !isLoadingFile ? 'Could Not Read Shared Ledger' : 'Syncing Shared Ledger'}
+              {notice && !isLoadingFile ? 'Could Not Read Workspace' : 'Syncing Shared Workspace'}
             </h2>
             <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
               {notice && !isLoadingFile
                 ? `Linked File ID: ${linkedFileId}`
-                : 'Downloading the latest KinLedger JSON directly from Google Drive…'}
+                : `Fetching latest ${DRIVE_WORKSPACE_FILENAME} directly from Google Drive (no cache)…`}
             </p>
             {notice && (
               <div className="mt-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-3 text-xs text-rose-800 dark:text-rose-200 text-left space-y-3">
@@ -596,12 +582,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         )}
 
         {/* STAGE 4: Member Login & First-Login Invite Flow */}
-        {stage === 'member_login' && ledger && (
+        {stage === 'member_login' && workspace && (
           <div className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-6 shadow-xs">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-xs font-medium text-teal-700 dark:text-teal-400">
-                  {ledger.householdName}
+                  KinLedger Schema v{workspace.schemaVersion} · {workspace.settings.currencyCode}
                 </p>
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 mt-0.5">
                   {!matchedMember
@@ -619,6 +605,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 Switch file
               </button>
             </div>
+
+            {schemaWarnings.length > 0 && (
+              <div className="mt-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                <div className="font-semibold inline-flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Schema validation warnings ({schemaWarnings.length})</span>
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                  {schemaWarnings.slice(0, 4).map((w, i) => (
+                    <li key={i} className="break-words">{w}</li>
+                  ))}
+                  {schemaWarnings.length > 4 && (
+                    <li>+{schemaWarnings.length - 4} more warning(s)</li>
+                  )}
+                </ul>
+              </div>
+            )}
 
             {!matchedMember ? (
               <form onSubmit={handleEmailLookup} className="mt-5 space-y-4">
@@ -666,10 +669,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     {matchedMember.name}
                   </div>
                   <div className="mt-0.5 text-slate-600 dark:text-slate-300">
-                    {matchedMember.email} · First-time invite activation
+                    {matchedMember.email} · {matchedMember.inviteStatus === 'PENDING' ? 'First-time invite activation' : 'Configure password'}
                   </div>
                   <p className="mt-2 leading-relaxed">
-                    Create a password or PIN to activate your KinLedger profile. This updates your member record directly in the shared Google Drive file.
+                    Create a password or PIN to activate your KinLedger profile. It will be hashed with PBKDF2-SHA256 (compatible with Android) and merged directly into Google Drive.
                   </p>
                 </div>
 
@@ -843,7 +846,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       <span>Verifying…</span>
                     </>
                   ) : (
-                    <span>Unlock Ledger</span>
+                    <span>Unlock Workspace</span>
                   )}
                 </button>
               </form>
@@ -864,7 +867,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       </div>
 
       <footer className="mt-8 text-center text-xs text-slate-500 dark:text-slate-500">
-        KinLedger Companion · Direct Google Drive Sync
+        KinLedger Companion · Schema v6 Direct Google Drive Sync
       </footer>
     </div>
   );

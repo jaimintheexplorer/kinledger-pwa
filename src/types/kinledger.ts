@@ -1,184 +1,248 @@
-export type InviteStatus = 'RECORD_ONLY' | 'INVITED' | 'PENDING' | 'ACTIVE' | 'DISABLED';
-export type ExpenseScope = 'JOINT' | 'PERSONAL';
-export type SalaryStatus = 'CREDITED' | 'SCHEDULED';
+// ============================================================================
+// KinLedger Workspace Schema v6 — Exact Mirror of Android kinledger_workspace.json
+// ============================================================================
 
-export interface Member {
+export const CURRENT_SCHEMA_VERSION = 6;
+export const PAYMENT_SOURCE_JOINT_POOL = 'JOINT_POOL';
+export const INVITE_STATUS_ACTIVE = 'ACTIVE' as const;
+export const INVITE_STATUS_PENDING = 'PENDING' as const;
+export const DRIVE_WORKSPACE_FILENAME = 'kinledger_workspace.json';
+
+export type CategoryScope = 'JOINT' | 'PERSONAL';
+export type PaymentMethod =
+  | 'AUTO_PAY'
+  | 'DEBIT_CARD'
+  | 'CREDIT_CARD'
+  | 'CASH'
+  | 'BANK_TRANSFER';
+export type TransactionStatus = 'PAID' | 'PENDING' | 'SCHEDULED';
+export type MemberRole = 'EARNER' | 'DEPENDENT';
+export type SalaryTaxMode = 'POST_TAX' | 'PRE_TAX';
+export type InviteStatus = 'ACTIVE' | 'PENDING';
+export type AuditEntityType =
+  | 'TRANSACTION'
+  | 'BUDGET'
+  | 'MEMBER'
+  | 'INVESTMENT'
+  | 'SETTLEMENT'
+  | 'SETTINGS';
+export type AuditAction = 'CREATE' | 'UPDATE' | 'DELETE' | 'RESTORE';
+export type ThemeMode = 'LIGHT' | 'DARK' | 'SYSTEM';
+
+export const PAYMENT_METHODS: readonly PaymentMethod[] = [
+  'AUTO_PAY',
+  'DEBIT_CARD',
+  'CREDIT_CARD',
+  'CASH',
+  'BANK_TRANSFER',
+] as const;
+
+export const TRANSACTION_STATUSES: readonly TransactionStatus[] = [
+  'PAID',
+  'PENDING',
+  'SCHEDULED',
+] as const;
+
+export interface WorkspaceSettings {
+  currencyCode: string;
+  currencySymbol: string;
+  nearLimitThresholdPercent: number;
+  showJointExpenses: boolean;
+  showPersonalExpenses: boolean;
+  themeMode: ThemeMode;
+  lastModifiedAt: string;
+  [key: string]: unknown;
+}
+
+export interface HouseholdMember {
   id: string;
   name: string;
-  /** Optional email address; empty string when member is tracked purely for record-keeping */
+  /** Lowercase trimmed email. Blank "" = record-only member */
   email: string;
-  role?: 'ADMIN' | 'MEMBER';
+  isAdmin: boolean;
   passwordHash: string | null;
   inviteStatus: InviteStatus;
-  /** Optional default post-tax monthly salary used as fallback when no salary entry exists for a month */
-  monthlyNetSalary?: number;
-  /** Optional default tax rate percentage (0-100) for post-tax normalization */
-  defaultTaxRatePct?: number;
-  /** Optional opening carry-over balance for joint share */
-  openingCarryOver?: number;
-  createdAt?: string;
-  updatedAt?: string;
+  role: MemberRole;
+  grossMonthlyIncome: number;
+  netTakeHomePay: number;
+  salaryTaxMode: SalaryTaxMode;
+  estimatedTaxRatePercent: number;
+  financialProfile: string;
+  avatarColorHex: string;
+  isActive: boolean;
+  lastModifiedAt: string;
   [key: string]: unknown;
 }
 
-export interface CategoryItem {
+export interface ExpenseCategory {
   id: string;
   name: string;
-  scope: ExpenseScope;
-  /** Optional default/recurring monthly budget stored directly on the category */
-  budget?: number;
-  /** Optional per-month budget map (YYYY-MM -> amount) stored on the category */
-  monthlyBudgets?: Record<string, number>;
-  isDeleted?: boolean;
-  sortOrder?: number;
-  updatedAt?: string;
+  scope: CategoryScope;
+  ownerMemberId: string | null;
+  iconKey: string;
+  isArchived: boolean;
+  lastModifiedAt: string;
   [key: string]: unknown;
 }
 
-export interface CategoryBudget {
+export interface MonthlyBudget {
+  /** Composite key: "$monthKey::$categoryId" */
   id: string;
-  category: string;
-  categoryId?: string;
-  scope: ExpenseScope;
-  /** YYYY-MM or 'DEFAULT' for recurring monthly budget */
-  month: string;
-  amount: number;
-  updatedAt?: string;
+  monthKey: string; // yyyy-MM
+  categoryId: string;
+  allocatedAmount: number;
+  lastModifiedBy: string;
+  lastModifiedByName: string;
+  lastModifiedAt: string;
   [key: string]: unknown;
 }
 
-export interface Expense {
+export interface ExpectedSalaryRecord {
+  /** Composite key: "$effectiveFromMonth::$memberId" */
   id: string;
-  date: string; // YYYY-MM-DD
-  amount: number;
-  category: string;
-  categoryId?: string;
-  scope: ExpenseScope;
-  /** Member ID who paid, or 'JOINT_ACCOUNT' when paid from the shared household account */
-  paidByMemberId: string;
-  /** For personal expenses or direct IOUs paid on behalf of another member */
-  forMemberId?: string;
-  /** Optional explicit per-member split overrides (memberId -> amount) */
-  customSplits?: Record<string, number>;
+  memberId: string;
+  effectiveFromMonth: string; // yyyy-MM
+  expectedMonthlySalary: number;
+  salaryTaxMode: SalaryTaxMode;
+  estimatedTaxRatePercent: number;
+  note: string;
+  lastModifiedBy: string;
+  lastModifiedByName: string;
+  lastModifiedAt: string;
+  [key: string]: unknown;
+}
+
+export interface MonthlySalaryCredit {
+  /** Composite key: "$monthKey::$memberId" */
+  id: string;
+  monthKey: string; // yyyy-MM
+  memberId: string;
+  creditedAmount: number;
+  note: string;
+  lastModifiedBy: string;
+  lastModifiedByName: string;
+  lastModifiedAt: string;
+  [key: string]: unknown;
+}
+
+export interface MonthlyJointContribution {
+  /** Composite key: "$monthKey::$memberId" */
+  id: string;
+  monthKey: string; // yyyy-MM
+  memberId: string;
+  contributedAmount: number;
+  note: string;
+  lastModifiedBy: string;
+  lastModifiedByName: string;
+  lastModifiedAt: string;
+  [key: string]: unknown;
+}
+
+export interface Transaction {
+  id: string;
+  date: string; // yyyy-MM-dd
+  monthKey: string; // yyyy-MM
   description: string;
-  notes?: string;
-  isDeleted?: boolean;
-  deletedAt?: string | null;
-  deletedBy?: string | null;
-  createdBy?: string;
+  categoryId: string;
+  /** "JOINT_POOL" or a HouseholdMember.id */
+  paymentSourceId: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  status: TransactionStatus;
+  remark: string;
+  createdBy: string;
+  createdByName: string;
   createdAt: string;
-  updatedAt: string;
+  lastModifiedBy: string;
+  lastModifiedByName: string;
+  lastModifiedAt: string;
+  isDeleted: boolean;
   [key: string]: unknown;
 }
 
-export interface SalaryEntry {
+export interface InvestmentPlan {
   id: string;
   memberId: string;
-  month: string; // YYYY-MM
-  date?: string; // YYYY-MM-DD
-  grossAmount?: number;
-  taxRatePct?: number;
-  /** Normalized post-tax net salary amount */
-  postTaxAmount: number;
-  status: SalaryStatus;
-  note?: string;
-  isDeleted?: boolean;
-  createdAt?: string;
-  updatedAt: string;
+  name: string;
+  category: string;
+  monthlyTarget: number;
+  isArchived: boolean;
+  lastModifiedAt: string;
   [key: string]: unknown;
 }
 
-export interface JointContribution {
+export interface InvestmentContribution {
   id: string;
+  investmentId: string;
   memberId: string;
-  date: string; // YYYY-MM-DD
-  month?: string; // YYYY-MM
+  date: string; // yyyy-MM-dd
+  monthKey: string; // yyyy-MM
   amount: number;
-  note?: string;
-  isDeleted?: boolean;
-  createdAt?: string;
-  updatedAt: string;
-  [key: string]: unknown;
-}
-
-export interface InvestmentEntry {
-  id: string;
-  memberId: string;
-  date: string; // YYYY-MM-DD
-  amount: number;
-  assetType: string; // e.g., Index Fund, 401k, Treasury, Crypto, Cash
-  accountName?: string;
-  note?: string;
-  isDeleted?: boolean;
-  createdAt?: string;
-  updatedAt: string;
-  [key: string]: unknown;
-}
-
-export interface Settlement {
-  id: string;
-  date: string; // YYYY-MM-DD
-  fromMemberId: string;
-  /** Recipient Member ID or 'JOINT_ACCOUNT' */
-  toMemberId: string;
-  amount: number;
-  note?: string;
-  isDeleted?: boolean;
-  createdBy?: string;
+  note: string;
+  createdBy: string;
+  createdByName: string;
   createdAt: string;
-  updatedAt: string;
+  lastModifiedAt: string;
   [key: string]: unknown;
 }
 
-export type AuditAction =
-  | 'MEMBER_ACTIVATED'
-  | 'MEMBER_UPDATED'
-  | 'EXPENSE_CREATED'
-  | 'EXPENSE_UPDATED'
-  | 'EXPENSE_SOFT_DELETED'
-  | 'EXPENSE_RESTORED'
-  | 'SETTLEMENT_CREATED'
-  | 'SETTLEMENT_DELETED'
-  | 'SALARY_SAVED'
-  | 'CONTRIBUTION_SAVED'
-  | 'INVESTMENT_SAVED'
-  | 'BUDGET_SAVED'
-  | 'LEDGER_INITIALIZED'
-  | string;
+export interface DebtSettlement {
+  id: string;
+  payerId: string;
+  receiverId: string;
+  amount: number;
+  date: string; // yyyy-MM-dd
+  note: string;
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+  lastModifiedAt: string;
+  [key: string]: unknown;
+}
+
+export interface FieldDiff {
+  field: string;
+  oldValue: string;
+  newValue: string;
+}
 
 export interface AuditLogEntry {
   id: string;
-  timestamp: string;
-  actorEmail: string;
+  timestamp: string; // ISO-8601 UTC
+  actorId: string;
   actorName: string;
-  action: AuditAction;
-  entityType: string;
+  entityType: AuditEntityType;
   entityId: string;
-  summary: string;
-  before: Record<string, unknown> | null;
-  after: Record<string, unknown> | null;
+  entitySummary: string;
+  action: AuditAction;
+  changes: FieldDiff[];
+  note: string;
   [key: string]: unknown;
 }
 
-export interface KinLedgerData {
+export interface WorkspaceSnapshot {
   schemaVersion: number;
-  householdName: string;
-  currency: string;
-  ownerEmail?: string;
-  updatedAt: string;
-  members: Member[];
-  categories: CategoryItem[];
-  budgets: CategoryBudget[];
-  expenses: Expense[];
-  salaries: SalaryEntry[];
-  jointContributions: JointContribution[];
-  investments: InvestmentEntry[];
-  settlements: Settlement[];
+  exportedAt: string;
+  settings: WorkspaceSettings;
+  members: HouseholdMember[];
+  categories: ExpenseCategory[];
+  budgets: MonthlyBudget[];
+  expectedSalaries: ExpectedSalaryRecord[];
+  salaryCredits: MonthlySalaryCredit[];
+  jointContributions: MonthlyJointContribution[];
+  transactions: Transaction[];
+  investments: InvestmentPlan[];
+  investmentContributions: InvestmentContribution[];
+  debtSettlements: DebtSettlement[];
   auditLogs: AuditLogEntry[];
   [key: string]: unknown;
 }
 
-export const JOINT_ACCOUNT_ID = 'JOINT_ACCOUNT';
+export interface LoadedWorkspaceResult {
+  snapshot: WorkspaceSnapshot;
+  warnings: string[];
+  fileName?: string;
+}
 
 export type NavTab = 'home' | 'expenses' | 'add' | 'members' | 'settings';
 
@@ -188,6 +252,15 @@ export interface PendingDriveWrite {
   details?: string[];
   confirmLabel?: string;
   destructive?: boolean;
-  mutate: (latestRemote: KinLedgerData) => KinLedgerData;
-  onSuccess?: (merged: KinLedgerData) => void;
+  /** Produces the next local WorkspaceSnapshot to merge with latest remote via WorkspaceMerger */
+  mutate: (latestRemote: WorkspaceSnapshot) => WorkspaceSnapshot;
+  onSuccess?: (merged: WorkspaceSnapshot) => void;
+}
+
+/**
+ * Formats current time as ISO-8601 UTC without fractional seconds: yyyy-MM-dd'T'HH:mm:ss'Z'
+ * Matches Android wire format so lexicographic LWW comparison is exact.
+ */
+export function nowUtcIso(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }

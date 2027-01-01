@@ -1,0 +1,754 @@
+Here is the complete, exact specification and a mathematically consistent sample kinledger_workspace.json (Schema v6) matching the KinLedger Android codebase so your web PWA stays 100% interoperable.
+1. Complete Sample kinledger_workspace.json (Schema v6)
+This sample includes:
+3 members: an Admin (POST_TAX, $6,000 -> 60% share), an Invited Member (PRE_TAX, $5,000 @ 20% tax = $4,000 effective -> 40% share, PENDING invite), and a Record-Only Dependent (no email, $0 -> 0% share).
+All 12 default joint categories plus per-member personal categories.
+2 months (2026-03 and 2026-04), including JOINT_POOL expenses, out-of-pocket joint expenses, personal expenses, a soft-deleted transaction, budgets, effective-dated expected salaries, salary credits, joint contributions, investments, a debt settlement, and audit log entries.
+JSON
+{
+  "schemaVersion": 6,
+  "exportedAt": "2026-04-15T18:30:00Z",
+  "settings": {
+    "currencyCode": "USD",
+    "currencySymbol": "$",
+    "nearLimitThresholdPercent": 85,
+    "showJointExpenses": true,
+    "showPersonalExpenses": true,
+    "themeMode": "SYSTEM",
+    "lastModifiedAt": "2026-03-01T10:00:00Z"
+  },
+  "members": [
+    {
+      "id": "member_1",
+      "name": "Alex",
+      "email": "alex@gmail.com",
+      "isAdmin": true,
+      "passwordHash": "pbkdf2_sha256$120000$YWJjZGVmZ2hpamtsbW5vcA==$MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      "inviteStatus": "ACTIVE",
+      "role": "EARNER",
+      "grossMonthlyIncome": 6000.0,
+      "netTakeHomePay": 6000.0,
+      "salaryTaxMode": "POST_TAX",
+      "estimatedTaxRatePercent": 0.0,
+      "financialProfile": "Primary earner",
+      "avatarColorHex": "#4F46E5",
+      "isActive": true,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "member_2",
+      "name": "Jordan",
+      "email": "jordan@gmail.com",
+      "isAdmin": false,
+      "passwordHash": null,
+      "inviteStatus": "PENDING",
+      "role": "EARNER",
+      "grossMonthlyIncome": 5000.0,
+      "netTakeHomePay": 4000.0,
+      "salaryTaxMode": "PRE_TAX",
+      "estimatedTaxRatePercent": 20.0,
+      "financialProfile": "Co-earner",
+      "avatarColorHex": "#0891B2",
+      "isActive": true,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "member_3",
+      "name": "Sam",
+      "email": "",
+      "isAdmin": false,
+      "passwordHash": null,
+      "inviteStatus": "ACTIVE",
+      "role": "DEPENDENT",
+      "grossMonthlyIncome": 0.0,
+      "netTakeHomePay": 0.0,
+      "salaryTaxMode": "POST_TAX",
+      "estimatedTaxRatePercent": 0.0,
+      "financialProfile": "Record-only dependent",
+      "avatarColorHex": "#059669",
+      "isActive": true,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    }
+  ],
+  "categories": [
+    {
+      "id": "cat_housing",
+      "name": "Housing (Rent / Mortgage)",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "home",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_utilities",
+      "name": "Utilities (Electric, Gas, Water, Trash)",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "bolt",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_internet_tech",
+      "name": "High-Speed Internet, Mobile & Household Tech",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "devices",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_groceries",
+      "name": "Groceries & Household Essentials (4 Adults)",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "cart",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_health",
+      "name": "Family Health, Dental & Prescription Care",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "health",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_insurance",
+      "name": "Home, Renters & Joint vehicle Insurance Policies",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "shield",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_upkeep",
+      "name": "Household Upkeep (Furniture & others), Repairs & Maintenance",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "build",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_transport",
+      "name": "Shared Local Transport, Transit & Fuel",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "transit",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_dining_leisure",
+      "name": "Restaurants, Family/Friends, Entertainment & Leisure",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "dining",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_subscriptions",
+      "name": "Subscription (Aura, AAA)",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "subscriptions",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_contingency",
+      "name": "Family Shared Contingency Operating Buffer (Miscellaneous & Other)",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "savings",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_dependent_stipend",
+      "name": "Dependent Stipend",
+      "scope": "JOINT",
+      "ownerMemberId": null,
+      "iconKey": "stipend",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_personal_member_1",
+      "name": "Alex Personal",
+      "scope": "PERSONAL",
+      "ownerMemberId": "member_1",
+      "iconKey": "person",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_personal_member_2",
+      "name": "Jordan Personal",
+      "scope": "PERSONAL",
+      "ownerMemberId": "member_2",
+      "iconKey": "person",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "cat_personal_member_3",
+      "name": "Sam Personal",
+      "scope": "PERSONAL",
+      "ownerMemberId": "member_3",
+      "iconKey": "person",
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    }
+  ],
+  "budgets": [
+    {
+      "id": "2026-03::cat_housing",
+      "monthKey": "2026-03",
+      "categoryId": "cat_housing",
+      "allocatedAmount": 2500.0,
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T10:05:00Z"
+    },
+    {
+      "id": "2026-03::cat_utilities",
+      "monthKey": "2026-03",
+      "categoryId": "cat_utilities",
+      "allocatedAmount": 300.0,
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T10:05:00Z"
+    },
+    {
+      "id": "2026-03::cat_groceries",
+      "monthKey": "2026-03",
+      "categoryId": "cat_groceries",
+      "allocatedAmount": 1200.0,
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T10:05:00Z"
+    },
+    {
+      "id": "2026-03::cat_personal_member_1",
+      "monthKey": "2026-03",
+      "categoryId": "cat_personal_member_1",
+      "allocatedAmount": 400.0,
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T10:05:00Z"
+    }
+  ],
+  "expectedSalaries": [
+    {
+      "id": "2026-03::member_1",
+      "memberId": "member_1",
+      "effectiveFromMonth": "2026-03",
+      "expectedMonthlySalary": 6000.0,
+      "salaryTaxMode": "POST_TAX",
+      "estimatedTaxRatePercent": 0.0,
+      "note": "Initial setup",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    },
+    {
+      "id": "2026-03::member_2",
+      "memberId": "member_2",
+      "effectiveFromMonth": "2026-03",
+      "expectedMonthlySalary": 5000.0,
+      "salaryTaxMode": "PRE_TAX",
+      "estimatedTaxRatePercent": 20.0,
+      "note": "Initial setup",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T10:00:00Z"
+    }
+  ],
+  "salaryCredits": [
+    {
+      "id": "2026-03::member_1",
+      "monthKey": "2026-03",
+      "memberId": "member_1",
+      "creditedAmount": 6000.0,
+      "note": "Full March salary credited",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-30T14:00:00Z"
+    },
+    {
+      "id": "2026-04::member_1",
+      "monthKey": "2026-04",
+      "memberId": "member_1",
+      "creditedAmount": 3000.0,
+      "note": "First biweekly paycheck",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-04-15T12:00:00Z"
+    }
+  ],
+  "jointContributions": [
+    {
+      "id": "2026-03::member_1",
+      "monthKey": "2026-03",
+      "memberId": "member_1",
+      "contributedAmount": 2500.0,
+      "note": "March transfer to joint account",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-02T09:00:00Z"
+    },
+    {
+      "id": "2026-03::member_2",
+      "monthKey": "2026-03",
+      "memberId": "member_2",
+      "contributedAmount": 1600.0,
+      "note": "March transfer to joint account",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-02T09:05:00Z"
+    }
+  ],
+  "transactions": [
+    {
+      "id": "tx_001",
+      "date": "2026-03-01",
+      "monthKey": "2026-03",
+      "description": "Monthly Apartment Rent",
+      "categoryId": "cat_housing",
+      "paymentSourceId": "JOINT_POOL",
+      "amount": 2500.0,
+      "paymentMethod": "AUTO_PAY",
+      "status": "PAID",
+      "remark": "Paid from shared checking",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-03-01T11:00:00Z",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-01T11:00:00Z",
+      "isDeleted": false
+    },
+    {
+      "id": "tx_002",
+      "date": "2026-03-10",
+      "monthKey": "2026-03",
+      "description": "Costco Groceries Run",
+      "categoryId": "cat_groceries",
+      "paymentSourceId": "member_1",
+      "amount": 500.0,
+      "paymentMethod": "CREDIT_CARD",
+      "status": "PAID",
+      "remark": "Paid out of pocket by Alex",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-03-10T18:00:00Z",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-10T18:00:00Z",
+      "isDeleted": false
+    },
+    {
+      "id": "tx_003",
+      "date": "2026-03-12",
+      "monthKey": "2026-03",
+      "description": "Gym Membership",
+      "categoryId": "cat_personal_member_1",
+      "paymentSourceId": "member_1",
+      "amount": 80.0,
+      "paymentMethod": "DEBIT_CARD",
+      "status": "PAID",
+      "remark": "",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-03-12T08:30:00Z",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-12T08:30:00Z",
+      "isDeleted": false
+    },
+    {
+      "id": "tx_004",
+      "date": "2026-03-15",
+      "monthKey": "2026-03",
+      "description": "Duplicate Coffee Entry",
+      "categoryId": "cat_personal_member_1",
+      "paymentSourceId": "member_1",
+      "amount": 12.5,
+      "paymentMethod": "CASH",
+      "status": "PAID",
+      "remark": "Entered twice",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-03-15T09:00:00Z",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-03-15T09:02:00Z",
+      "isDeleted": true
+    },
+    {
+      "id": "tx_005",
+      "date": "2026-04-01",
+      "monthKey": "2026-04",
+      "description": "Monthly Apartment Rent",
+      "categoryId": "cat_housing",
+      "paymentSourceId": "JOINT_POOL",
+      "amount": 2500.0,
+      "paymentMethod": "AUTO_PAY",
+      "status": "PAID",
+      "remark": "",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-04-01T10:00:00Z",
+      "lastModifiedBy": "member_1",
+      "lastModifiedByName": "Alex",
+      "lastModifiedAt": "2026-04-01T10:00:00Z",
+      "isDeleted": false
+    }
+  ],
+  "investments": [
+    {
+      "id": "inv_001",
+      "memberId": "member_1",
+      "name": "S&P 500 Index Fund",
+      "category": "Index ETF",
+      "monthlyTarget": 500.0,
+      "isArchived": false,
+      "lastModifiedAt": "2026-03-01T10:10:00Z"
+    }
+  ],
+  "investmentContributions": [
+    {
+      "id": "invc_001",
+      "investmentId": "inv_001",
+      "memberId": "member_1",
+      "date": "2026-03-20",
+      "monthKey": "2026-03",
+      "amount": 500.0,
+      "note": "Auto-invest",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-03-20T15:00:00Z",
+      "lastModifiedAt": "2026-03-20T15:00:00Z"
+    }
+  ],
+  "debtSettlements": [
+    {
+      "id": "stl_001",
+      "payerId": "member_2",
+      "receiverId": "member_1",
+      "amount": 100.0,
+      "date": "2026-03-25",
+      "note": "Partial reimbursement for Costco run",
+      "createdBy": "member_1",
+      "createdByName": "Alex",
+      "createdAt": "2026-03-25T16:00:00Z",
+      "lastModifiedAt": "2026-03-25T16:00:00Z"
+    }
+  ],
+  "auditLogs": [
+    {
+      "id": "aud_001",
+      "timestamp": "2026-04-15T12:00:00Z",
+      "actorId": "member_1",
+      "actorName": "Alex",
+      "entityType": "MEMBER",
+      "entityId": "2026-04::member_1",
+      "entitySummary": "Salary Credited · Alex (2026-04)",
+      "action": "UPDATE",
+      "changes": [
+        {
+          "field": "salaryCredited",
+          "oldValue": "6000.00",
+          "newValue": "3000.00"
+        }
+      ],
+      "note": "First biweekly paycheck"
+    },
+    {
+      "id": "aud_002",
+      "timestamp": "2026-03-15T09:02:00Z",
+      "actorId": "member_1",
+      "actorName": "Alex",
+      "entityType": "TRANSACTION",
+      "entityId": "tx_004",
+      "entitySummary": "Duplicate Coffee Entry ($12.50)",
+      "action": "DELETE",
+      "changes": [
+        {
+          "field": "isDeleted",
+          "oldValue": "false",
+          "newValue": "true"
+        }
+      ],
+      "note": "Soft-deleted duplicate"
+    }
+  ]
+}
+2. Exact Schema Reference (Every Field, Type, Default & Enum)
+All timestamps are ISO-8601 UTC (yyyy-MM-dd'T'HH:mm:ss'Z'). Dates are yyyy-MM-dd. Month keys are yyyy-MM.
+Enums & Wire Constants
+Type / Constant	Exact Allowed String Values
+CategoryScope	"JOINT", "PERSONAL"
+PaymentMethod	"AUTO_PAY", "DEBIT_CARD", "CREDIT_CARD", "CASH", "BANK_TRANSFER"
+TransactionStatus	"PAID", "PENDING", "SCHEDULED"
+MemberRole	"EARNER", "DEPENDENT"
+SalaryTaxMode	"POST_TAX", "PRE_TAX"
+AuditEntityType	"TRANSACTION", "BUDGET", "MEMBER", "INVESTMENT", "SETTLEMENT", "SETTINGS"
+AuditAction	"CREATE", "UPDATE", "DELETE", "RESTORE"
+ThemeMode	"LIGHT", "DARK", "SYSTEM"
+PAYMENT_SOURCE_JOINT_POOL	"JOINT_POOL"
+INVITE_STATUS_ACTIVE / PENDING	"ACTIVE", "PENDING"
+DRIVE_WORKSPACE_FILENAME	"kinledger_workspace.json"
+Top-Level WorkspaceSnapshot
+Field	JSON Type	Default	Notes
+schemaVersion	number (int)	6	Current schema version is 6.
+exportedAt	string	ISO-8601 UTC	Updated on every write/merge.
+transactions	Transaction[]	[]	Soft-deleted rows stay in array (isDeleted: true).
+budgets	MonthlyBudget[]	[]	Keyed by "$monthKey::$categoryId".
+categories	ExpenseCategory[]	[]	Both JOINT and PERSONAL categories.
+members	HouseholdMember[]	[]	Active and deactivated (isActive: false) members.
+investments	InvestmentPlan[]	[]	Per-member investment plans.
+investmentContributions	InvestmentContribution[]	[]	Contribution records.
+debtSettlements	DebtSettlement[]	[]	Pairwise reimbursement records.
+salaryCredits	MonthlySalaryCredit[]	[]	Actual credited salary overrides per month.
+expectedSalaries	ExpectedSalaryRecord[]	[]	Effective-dated expected salary history.
+jointContributions	MonthlyJointContribution[]	[]	Actual member transfers into Joint Pool per month.
+settings	WorkspaceSettings	defaults below	Workspace preferences.
+auditLogs	AuditLogEntry[]	[]	Append-only audit trail.
+Sub-Objects
+WorkspaceSettings
+Field	Type	Default	Notes
+currencyCode	string	"USD"	ISO 4217 code
+currencySymbol	string	"$"	Display symbol
+nearLimitThresholdPercent	number (int)	85	Allowed range 60..95
+showJointExpenses	boolean	true	Toggles joint section on Home
+showPersonalExpenses	boolean	true	Toggles personal section
+themeMode	ThemeMode	"SYSTEM"	"LIGHT" | "DARK" | "SYSTEM"
+lastModifiedAt	string	""	Used for LWW merge
+HouseholdMember
+Field	Type	Default	Notes
+id	string	—	Onboarding: "member_1", "member_2", ...; Settings: "member_<uuid>"
+name	string	—	Display name
+email	string	""	Lowercase trimmed Gmail. Blank "" = record-only member
+isAdmin	boolean	false	true for creator, false for invited/record-only members
+passwordHash	string | null	null	null = pending first-login setup or record-only
+inviteStatus	string	"ACTIVE"	"ACTIVE" (Admin, completed invite, or record-only) or "PENDING" (invited w/ email before first login)
+role	MemberRole	—	"EARNER" or "DEPENDENT"
+grossMonthlyIncome	number (double)	—	Entered expected monthly salary
+netTakeHomePay	number (double)	—	Effective post-tax monthly salary
+salaryTaxMode	SalaryTaxMode	"POST_TAX"	"POST_TAX" or "PRE_TAX"
+estimatedTaxRatePercent	number (double)	0.0	Clamped 0.0..100.0; used only when PRE_TAX
+financialProfile	string	""	Optional short label/note
+avatarColorHex	string	"#4F46E5"	Hex color string
+isActive	boolean	true	false = archived/deactivated
+lastModifiedAt	string	—	ISO-8601 UTC
+ExpenseCategory
+Field	Type	Default	Notes
+id	string	—	Personal slots use "cat_personal_${member.id}"
+name	string	—	Display name
+scope	CategoryScope	—	"JOINT" or "PERSONAL"
+ownerMemberId	string | null	null	null for JOINT; member.id for PERSONAL
+iconKey	string	"category"	home, bolt, devices, cart, health, shield, build, transit, dining, subscriptions, savings, stipend, person, category
+isArchived	boolean	false	Archived categories excluded from active budgets/KPIs
+lastModifiedAt	string	—	ISO-8601 UTC
+Transaction
+Field	Type	Default	Notes
+id	string	—	Unique ID
+date	string	—	yyyy-MM-dd; future dates (date > today) rejected
+monthKey	string	—	yyyy-MM (date.slice(0, 7))
+description	string	—	Expense title
+categoryId	string	—	References ExpenseCategory.id
+paymentSourceId	string	—	"JOINT_POOL" or a HouseholdMember.id
+amount	number (double)	—	Positive currency amount
+paymentMethod	PaymentMethod	—	Payment method enum
+status	TransactionStatus	—	"PAID", "PENDING", or "SCHEDULED"
+remark	string	""	Optional note
+createdBy, createdByName, createdAt	string	—	Creator member ID, name, ISO-8601 UTC
+lastModifiedBy, lastModifiedByName, lastModifiedAt	string	—	Editor member ID, name, ISO-8601 UTC
+isDeleted	boolean	false	Soft-delete flag (restorable via Audit Log)
+MonthlyBudget
+Field	Type	Notes
+id	string	"$monthKey::$categoryId"
+monthKey	string	yyyy-MM
+categoryId	string	References ExpenseCategory.id
+allocatedAmount	number (double)	Target budget (>= 0.0)
+lastModifiedBy, lastModifiedByName, lastModifiedAt	string	Audit metadata
+ExpectedSalaryRecord
+Field	Type	Default	Notes
+id	string	—	"$effectiveFromMonth::$memberId"
+memberId	string	—	References HouseholdMember.id
+effectiveFromMonth	string	—	yyyy-MM (applies inclusively going forward)
+expectedMonthlySalary	number (double)	—	Entered salary (>= 0.0)
+salaryTaxMode	SalaryTaxMode	"POST_TAX"	"POST_TAX" or "PRE_TAX"
+estimatedTaxRatePercent	number (double)	0.0	Clamped 0.0..100.0
+note	string	""	Optional reason
+lastModifiedBy, lastModifiedByName, lastModifiedAt	string	—	Audit metadata
+MonthlySalaryCredit & MonthlyJointContribution
+Both use identical composite IDs "$monthKey::$memberId" and fields:
+id: string, monthKey: string, memberId: string, note: string (default ""), lastModifiedBy, lastModifiedByName, lastModifiedAt: string.
+MonthlySalaryCredit adds creditedAmount: number (double) (>= 0.0).
+MonthlyJointContribution adds contributedAmount: number (double) (>= 0.0).
+InvestmentPlan & InvestmentContribution
+InvestmentPlan: id, memberId, name, category, monthlyTarget: number, isArchived: boolean (default false), lastModifiedAt.
+InvestmentContribution: id, investmentId, memberId, date (yyyy-MM-dd), monthKey (yyyy-MM), amount: number, note: string (""), createdBy, createdByName, createdAt, lastModifiedAt.
+DebtSettlement
+id, payerId (debtor paying back), receiverId (creditor receiving), amount: number, date (yyyy-MM-dd), note: string (""), createdBy, createdByName, createdAt, lastModifiedAt.
+AuditLogEntry & FieldDiff
+AuditLogEntry: id, timestamp (ISO-8601 UTC), actorId, actorName, entityType (AuditEntityType), entityId, entitySummary (""), action (AuditAction), changes: FieldDiff[] ([]), note ("").
+FieldDiff: field: string, oldValue: string, newValue: string.
+Redaction rule: Password changes must log redacted placeholders ("Not Set" / "Set" -> "Not Set" / "Configured"), never plaintext or hash strings.
+3. Exact Calculation & Analytics Rules
+A. Dynamic Month Range & Upcoming Preview
+nowMonth = current YYYY-MM; upcomingMonth = nowMonth + 1 month.
+availableMonths: spans continuously from min(all valid tx.monthKey and budget.monthKey <= nowMonth) (or nowMonth if none) through upcomingMonth, capped at 240 months.
+isUpcomingMonth = monthKey > nowMonth.
+For any upcoming month (monthKey > nowMonth):
+Actual spend is forced to 0.0 (even if transactions exist).
+Utilization is 0.0, status is "ON_TRACK".
+Future-dated inputs (date > today) are rejected for transactions, investment contributions, and debt settlements.
+B. Salaries & Effective Post-Tax Basis
+Effective Post-Tax Formula:
+If member.role == "DEPENDENT": effectivePostTax = 0.0.
+Else if salaryTaxMode == "POST_TAX": effectivePostTax = max(0.0, salary).
+Else ("PRE_TAX"): effectivePostTax = max(0.0, salary) * (1 - clamp(estimatedTaxRatePercent, 0.0, 100.0) / 100.0).
+Effective-Dated Expected Salary for Month m:
+Filter expectedSalaries by memberId, sort ascending by effectiveFromMonth.
+Pick the last record where effectiveFromMonth <= m.
+If all records are after m, pick the earliest record.
+If no ExpectedSalaryRecord exists for the member, fall back to member.grossMonthlyIncome (or netTakeHomePay if gross <= 0) with member.salaryTaxMode & member.estimatedTaxRatePercent.
+Salary Credited & Remain to Credit for Month m:
+salaryCredited:
+If an explicit MonthlySalaryCredit exists for (m, memberId): max(0.0, creditedAmount).
+Else if m > nowMonth (upcoming preview): 0.0.
+Else: effectiveExpectedSalaryForMonth(member, m).
+salaryRemainToCredit = max(0.0, expectedSalary - salaryCredited) (floored at 0.0).
+C. Household Proportional Share
+For a given month m, let totalPostTax = sum(effectiveExpectedSalaryForMonth(activeMember, m)) across all isActive == true members.
+For each member:
+If !isActive or role == "DEPENDENT" or totalPostTax <= 0.0: shareRatio = 0.0.
+Else: shareRatio = clamp(memberEffectivePostTax / totalPostTax, 0.0, 1.0).
+D. Budgets, Fallback Inheritance & Home Dashboard KPIs
+Category Budget for selectedMonth:
+Use explicit MonthlyBudget for (selectedMonth, categoryId) if present.
+Otherwise, fall back to the latest configured MonthlyBudget for that categoryId (in Dashboard/Category views: latest across all months; in the chronological Carry-Over Chain for month m: latest strictly < m, else 0.0).
+Home Hero KPIs (computed strictly across non-archived JOINT categories when settings.showJointExpenses == true; PERSONAL categories are excluded from Home's joint-only cards):
+totalBudget = sum(jointCategory.budgeted)
+actualSpent = isUpcomingMonth ? 0.0 : sum(non-deleted JOINT transactions in selectedMonth)
+netVariance = totalBudget - actualSpent
+utilizationPercent = isUpcomingMonth ? 0.0 : (totalBudget > 0 ? (actualSpent / totalBudget) * 100.0 : (actualSpent > 0 ? 100.0 : 0.0))
+utilizationStatus:
+"ON_TRACK" if isUpcomingMonth
+"OVER_BUDGET" if (totalBudget <= 0 && actualSpent > 0) || utilizationPercent > 100.0
+"NEAR_LIMIT" if utilizationPercent >= settings.nearLimitThresholdPercent
+"ON_TRACK" otherwise.
+E. 3-Component Joint Contribution & Prior-Month Carry-Over Chain
+For each member, compute month-by-month starting at earliestDataMonth (the earliest monthKey <= maxTargetMonth across non-deleted transactions, budgets, and jointContributions; months before earliestDataMonth have 0.0 obligation and 0.0 carry-over; cap iteration at 240 months):
+Start with priorCarryOver = 0.0 at earliestDataMonth.
+For each month m from earliestDataMonth through maxTargetMonth:
+jointBudget(m) = sum over active JOINT categories of (budget for m, or latest budget < m, or 0.0).
+budgetShare(m) = shareRatio(member, m) * jointBudget(m).
+requiredContribution(m) = budgetShare(m) - priorCarryOver.
+actualContrib(m) = MonthlyJointContribution(m, member).contributedAmount (or 0.0 if absent).
+actualJointExpense(m) = (m > nowMonth) ? 0.0 : sum(non-deleted JOINT txs in m).
+outOfPocketJointPaid(m) = (m > nowMonth) ? 0.0 : sum(non-deleted JOINT txs in m where paymentSourceId == member.id).
+Compute the 3 carry-over components for month m + 1:
+priorBudgetSurplusDeficitShare = shareRatio(member, m) * (jointBudget(m) - actualJointExpense(m))
+priorContributionVariance = actualContrib(m) - requiredContribution(m)
+outOfPocketJointPaid (direct out-of-pocket joint spending credited back 100% to payer)
+nextCarryOver = priorBudgetSurplusDeficitShare + priorContributionVariance + outOfPocketJointPaid.
+Advance priorCarryOver = nextCarryOver into m + 1.
+F. Member Profile Card 1/3 ("Expense Overview") & YTD / End-of-Year Forecast
+Single-Month / YTD Aggregation (for YTD, sum across months YYYY-01 .. selectedMonth):
+jointExpenses = sum of requiredContribution(m) over included months.
+personalExpenses = sum of non-deleted transactions in member's PERSONAL categories over included non-upcoming months (0.0 for upcoming).
+totalExpenses = jointExpenses + personalExpenses.
+savings = salaryCredited - totalExpenses.
+End-of-Year Forecast (iterates all 12 months YYYY-01..YYYY-12 of nowYear):
+monthSalary: explicit MonthlySalaryCredit if present, else effectiveExpectedSalaryForMonth(member, m).
+monthJoint & monthPersonal:
+Past (m < nowMonth): actualJoint * shareRatio(m) and actualPersonal.
+Current (m == nowMonth): max(actualJoint, plannedJoint) * shareRatio(m) and max(actualPersonal, plannedPersonal).
+Future (m > nowMonth): plannedJoint * shareRatio(m) and plannedPersonal.
+projectedAnnualSavings = sum(monthSalary) - (sum(monthJoint) + sum(monthPersonal)).
+G. Pairwise Debt Matrix (computeDebtMatrix)
+Filters non-deleted, non-upcoming (monthKey <= nowMonth) transactions where paymentSourceId != "JOINT_POOL" and paymentSourceId is an active member (payerId).
+Uses static active-member post-tax share ratios (memberIncomeBasis(d) / sum(activeMembers.memberIncomeBasis)).
+For each qualifying transaction:
+If category is JOINT: every other active member d != payerId owes payerId tx.amount * shareRatio(d) (ignore entries <= 0.005).
+If category is PERSONAL: if category.ownerMemberId != null && ownerMemberId != payerId, ownerMemberId owes payerId the full tx.amount.
+For each DebtSettlement(payerId, receiverId, amount): reduces what payerId owes receiverId by -amount.
+Netting for cell (debtor, creditor):
+Diagonal (debtor == creditor): isSelf = true, amountOwed = 0.0.
+Off-diagonal: netRaw = sum(events debtor->creditor) - sum(events creditor->debtor); amountOwed = netRaw > 0.005 ? netRaw : 0.0.
+4. Members, Admin/Invite Flags, Passwords & Cross-Platform Links
+Member Roles & Invite States
+Member Type	isAdmin	email	passwordHash	inviteStatus
+Household Creator (Admin)	true	"admin@gmail.com"	PBKDF2 hash (set in onboarding)	"ACTIVE"
+Invited Member (before 1st login)	false	"member@gmail.com"	null	"PENDING"
+Invited Member (after 1st login)	false	"member@gmail.com"	PBKDF2 hash	"ACTIVE"
+Record-Only Member (no invite)	false	""	null	"ACTIVE"
+Login Matching: Match active member by case-insensitive trimmed email (fallback to name only when email is blank). If passwordHash is null/blank, prompt the user to create a password (min length 4), store the hash, set inviteStatus = "ACTIVE", update lastModifiedAt, and sync to Drive.
+Password Hash Format (100% Web Crypto Compatible)
+Text
+pbkdf2_sha256$<iterations>$<base64Salt>$<base64DerivedKey>
+Algorithm: PBKDF2WithHmacSHA256 (SubtleCrypto.deriveBits with { name: "PBKDF2", hash: "SHA-256", salt, iterations })
+Defaults on creation: iterations = 120000, salt = 16 random bytes, derivedKey = 256 bits (32 bytes), standard Base64 without line breaks (btoa).
+Verification: Accepts iterations in 10_000..1_000_000 and salt.length >= 8; compare derived bytes in constant time.
+Live Invite Link Format
+Text
+https://jaimintheexplorer.github.io/kinledger-pwa/#fileId=<driveFileId>
+Valid driveFileId pattern: ^[a-zA-Z0-9_-]{10,120}$.
+5. Exact Google Drive API Sync & Merge Rules
+OAuth Scopes & Identity
+Scopes:
+https://www.googleapis.com/auth/drive.file
+email
+profile
+User Info Endpoint: GET https://www.googleapis.com/oauth2/v3/userinfo with header Authorization: Bearer <accessToken> (used to match signed-in Google email to a HouseholdMember).
+Drive REST Endpoints (https://www.googleapis.com/)
+All requests include Authorization: Bearer <accessToken>.
+Find Workspace File:
+GET /drive/v3/files?q=name%20%3D%20'kinledger_workspace.json'%20and%20trashed%20%3D%20false&spaces=drive&fields=files(id,name,modifiedTime)
+Fetch File Metadata (when joining by #fileId):
+GET /drive/v3/files/{fileId}?fields=id,name,modifiedTime
+Download Ledger JSON:
+GET /drive/v3/files/{fileId}?alt=media
+Create New File (first-time Admin setup):
+POST /upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime
+Content-Type: multipart/related; boundary=<boundary>
+Part 1 (application/json; charset=UTF-8): {"name":"kinledger_workspace.json","mimeType":"application/json"}
+Part 2 (application/json; charset=UTF-8): pretty-printed WorkspaceSnapshot JSON.
+Update Existing File:
+PATCH /upload/drive/v3/files/{fileId}?uploadType=media&fields=id,name,modifiedTime
+Content-Type: application/json; charset=UTF-8
+Raw WorkspaceSnapshot JSON body.
+Grant Editor Access to Invited Member:
+POST /drive/v3/files/{fileId}/permissions?sendNotificationEmail=true
+Body: {"role":"writer","type":"user","emailAddress":"<memberEmail>"}
+Pull-Before-Write Conflict-Safe Sync Algorithm
+Serialize all sync operations through an async lock/queue:
+Persist changes locally (IndexedDB / localStorage) immediately.
+Resolve fileId (stored driveFileId, otherwise first match from GET /drive/v3/files).
+If fileId exists:
+Download remote JSON via GET /drive/v3/files/{fileId}?alt=media.
+Parse remote WorkspaceSnapshot and merge: merged = merge(local, remote).
+Save merged back to local cache.
+Upload merged via PATCH (if fileId exists) or POST multipart (if creating new), and store the returned fileId.
+If any request returns HTTP 401, silently refresh the OAuth access token and retry once.
+Deterministic Merge Rules (WorkspaceMerger.merge(local, remote))
+All 10 mutable arrays (transactions, budgets, categories, members, investments, investmentContributions, debtSettlements, salaryCredits, expectedSalaries, jointContributions):
+Merge by unique id.
+When an id exists in both, keep the record with the lexicographically greater ISO-8601 UTC lastModifiedAt (on tie >=, local wins).
+auditLogs:
+Append-only union by unique id (never delete or overwrite existing entries), sorted descending by timestamp.
+settings:
+Keep local.settings if local.settings.lastModifiedAt >= remote.settings.lastModifiedAt, else remote.settings.
+schemaVersion: max(6, local.schemaVersion, remote.schemaVersion).
+exportedAt: set to current ISO-8601 UTC timestamp.

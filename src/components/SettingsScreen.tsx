@@ -1,25 +1,39 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   FileJson,
+  FolderKanban,
   History,
   LogOut,
   Moon,
   RefreshCw,
+  RotateCcw,
   Search,
+  Sliders,
   Sun,
   Users,
 } from 'lucide-react';
-import { KinLedgerData, Member } from '../types/kinledger';
+import {
+  AuditLogEntry,
+  DRIVE_WORKSPACE_FILENAME,
+  ExpenseCategory,
+  FieldDiff,
+  HouseholdMember,
+  PendingDriveWrite,
+  WorkspaceSnapshot,
+  nowUtcIso,
+} from '../types/kinledger';
 import { buildInviteUrl, isMemberAdmin } from '../utils/invite';
+import { generateId } from '../utils/crypto';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsScreenProps {
-  ledger: KinLedgerData;
-  activeMember: Member;
+  workspace: WorkspaceSnapshot;
+  activeMember: HouseholdMember;
   linkedFileId: string;
   lastSyncedAt: string | null;
   isSyncing: boolean;
@@ -30,10 +44,21 @@ interface SettingsScreenProps {
   onSwitchMember: () => void;
   onSwitchFile: () => void;
   onSignOut: () => Promise<void>;
+  onRequestDriveWrite: (write: PendingDriveWrite) => void;
 }
 
+const CURRENCY_OPTIONS = [
+  { code: 'USD', symbol: '$' },
+  { code: 'EUR', symbol: '€' },
+  { code: 'GBP', symbol: '£' },
+  { code: 'CAD', symbol: '$' },
+  { code: 'AUD', symbol: '$' },
+  { code: 'INR', symbol: '₹' },
+  { code: 'JPY', symbol: '¥' },
+];
+
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
-  ledger,
+  workspace,
   activeMember,
   linkedFileId,
   lastSyncedAt,
@@ -45,25 +70,38 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSwitchMember,
   onSwitchFile,
   onSignOut,
+  onRequestDriveWrite,
 }) => {
   const [copiedLink, setCopiedLink] = useState(false);
   const [auditSearch, setAuditSearch] = useState('');
   const [expandedAuditId, setExpandedAuditId] = useState<string | null>(null);
 
+  // Editable WorkspaceSettings state
+  const [editCurrencyCode, setEditCurrencyCode] = useState(workspace.settings.currencyCode);
+  const [editThreshold, setEditThreshold] = useState(workspace.settings.nearLimitThresholdPercent);
+  const [editShowJoint, setEditShowJoint] = useState(workspace.settings.showJointExpenses);
+  const [editShowPersonal, setEditShowPersonal] = useState(workspace.settings.showPersonalExpenses);
+
+  const isAdmin = useMemo(() => isMemberAdmin(workspace, activeMember), [workspace, activeMember]);
+  const liveInviteUrl = useMemo(() => buildInviteUrl(linkedFileId), [linkedFileId]);
+
+  const settingsDirty =
+    editCurrencyCode !== workspace.settings.currencyCode ||
+    editThreshold !== workspace.settings.nearLimitThresholdPercent ||
+    editShowJoint !== workspace.settings.showJointExpenses ||
+    editShowPersonal !== workspace.settings.showPersonalExpenses;
+
   const filteredAuditLogs = useMemo(() => {
     const q = auditSearch.trim().toLowerCase();
-    return [...ledger.auditLogs]
-      .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    return [...workspace.auditLogs]
+      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
       .filter((entry) => {
         if (!q) return true;
-        return `${entry.action} ${entry.summary} ${entry.actorName} ${entry.actorEmail} ${entry.entityType}`
+        return `${entry.action} ${entry.entitySummary} ${entry.actorName} ${entry.entityType} ${entry.note}`
           .toLowerCase()
           .includes(q);
       });
-  }, [ledger.auditLogs, auditSearch]);
-
-  const isAdmin = useMemo(() => isMemberAdmin(ledger, activeMember), [ledger, activeMember]);
-  const liveInviteUrl = useMemo(() => buildInviteUrl(linkedFileId), [linkedFileId]);
+  }, [workspace.auditLogs, auditSearch]);
 
   const handleCopyInviteLink = async () => {
     try {
@@ -71,8 +109,120 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2500);
     } catch {
-      // Clipboard fallback ignored gracefully
+      // Ignore clipboard failure
     }
+  };
+
+  const handleSaveWorkspaceSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    const matchedCurrency = CURRENCY_OPTIONS.find((c) => c.code === editCurrencyCode);
+    const nextSymbol = matchedCurrency?.symbol || editCurrencyCode;
+    const clampedThreshold = Math.min(95, Math.max(60, Math.round(editThreshold)));
+
+    onRequestDriveWrite({
+      title: 'Save Workspace Settings',
+      description: `Update shared WorkspaceSettings in ${DRIVE_WORKSPACE_FILENAME} for all Android and PWA devices.`,
+      details: [
+        `Currency: ${editCurrencyCode} (${nextSymbol})`,
+        `Near-Limit Threshold: ${clampedThreshold}%`,
+        `Show Joint: ${editShowJoint ? 'Yes' : 'No'} · Show Personal: ${editShowPersonal ? 'Yes' : 'No'}`,
+      ],
+      confirmLabel: 'Save Settings',
+      mutate: (remote) => {
+        const nowUtc = nowUtcIso();
+        const prev = remote.settings;
+        const changes: FieldDiff[] = [];
+        if (prev.currencyCode !== editCurrencyCode) {
+          changes.push({ field: 'currencyCode', oldValue: prev.currencyCode, newValue: editCurrencyCode });
+        }
+        if (prev.nearLimitThresholdPercent !== clampedThreshold) {
+          changes.push({
+            field: 'nearLimitThresholdPercent',
+            oldValue: String(prev.nearLimitThresholdPercent),
+            newValue: String(clampedThreshold),
+          });
+        }
+        if (prev.showJointExpenses !== editShowJoint) {
+          changes.push({
+            field: 'showJointExpenses',
+            oldValue: String(prev.showJointExpenses),
+            newValue: String(editShowJoint),
+          });
+        }
+        if (prev.showPersonalExpenses !== editShowPersonal) {
+          changes.push({
+            field: 'showPersonalExpenses',
+            oldValue: String(prev.showPersonalExpenses),
+            newValue: String(editShowPersonal),
+          });
+        }
+
+        const audit: AuditLogEntry = {
+          id: generateId('aud'),
+          timestamp: nowUtc,
+          actorId: activeMember.id,
+          actorName: activeMember.name,
+          entityType: 'SETTINGS',
+          entityId: 'workspace',
+          entitySummary: 'Workspace Settings',
+          action: 'UPDATE',
+          changes,
+          note: '',
+        };
+
+        return {
+          ...remote,
+          settings: {
+            ...remote.settings,
+            currencyCode: editCurrencyCode,
+            currencySymbol: nextSymbol,
+            nearLimitThresholdPercent: clampedThreshold,
+            showJointExpenses: editShowJoint,
+            showPersonalExpenses: editShowPersonal,
+            lastModifiedAt: nowUtc,
+          },
+          auditLogs: [audit, ...remote.auditLogs],
+        };
+      },
+    });
+  };
+
+  const handleToggleArchiveCategory = (cat: ExpenseCategory) => {
+    const nextArchived = !cat.isArchived;
+    onRequestDriveWrite({
+      title: nextArchived ? 'Archive Category' : 'Restore Category',
+      description: `${
+        nextArchived ? 'Archive' : 'Unarchive'
+      } "${cat.name}" (${cat.scope}) in ${DRIVE_WORKSPACE_FILENAME}. Existing historical transactions remain intact.`,
+      details: [`Category ID: ${cat.id}`, `isArchived: ${String(cat.isArchived)} → ${String(nextArchived)}`],
+      confirmLabel: nextArchived ? 'Archive' : 'Restore',
+      destructive: nextArchived,
+      mutate: (remote) => {
+        const nowUtc = nowUtcIso();
+        const nextCategories = remote.categories.map((c) =>
+          c.id === cat.id ? { ...c, isArchived: nextArchived, lastModifiedAt: nowUtc } : c
+        );
+        const audit: AuditLogEntry = {
+          id: generateId('aud'),
+          timestamp: nowUtc,
+          actorId: activeMember.id,
+          actorName: activeMember.name,
+          entityType: 'BUDGET',
+          entityId: cat.id,
+          entitySummary: `Category ${cat.name}`,
+          action: nextArchived ? 'DELETE' : 'RESTORE',
+          changes: [
+            { field: 'isArchived', oldValue: String(cat.isArchived), newValue: String(nextArchived) },
+          ],
+          note: '',
+        };
+        return {
+          ...remote,
+          categories: nextCategories,
+          auditLogs: [audit, ...remote.auditLogs],
+        };
+      },
+    });
   };
 
   return (
@@ -87,7 +237,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               {lastSyncedAt
                 ? `Last synced ${new Date(lastSyncedAt).toLocaleString()}`
-                : 'Connected directly to Google Drive'}
+                : 'Live direct sync (no local cache)'}
             </p>
           </div>
           <button
@@ -102,17 +252,21 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </div>
 
         {syncError && (
-          <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+          <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 break-words">
             {syncError}
           </div>
         )}
 
         <div className="rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3.5 space-y-2.5">
-          <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+          <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 flex-wrap">
             <FileJson className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-            <span className="font-semibold truncate">{ledger.householdName}</span>
+            <span className="font-semibold font-numeric">{DRIVE_WORKSPACE_FILENAME}</span>
             <span aria-hidden="true">·</span>
-            <span className="font-numeric">{ledger.currency}</span>
+            <span className="font-numeric">Schema v{workspace.schemaVersion}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-numeric">
+              {workspace.settings.currencyCode} ({workspace.settings.currencySymbol})
+            </span>
           </div>
           <div className="text-[11px] font-numeric text-slate-500 dark:text-slate-400 break-all">
             File ID: {linkedFileId}
@@ -153,15 +307,156 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </div>
       </section>
 
+      {/* Shared Workspace Settings (Schema v6 WorkspaceSettings) */}
+      <section className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <Sliders className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+          <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+            Workspace Settings
+          </h2>
+        </div>
+
+        <form onSubmit={handleSaveWorkspaceSettings} className="space-y-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Currency
+              </label>
+              <select
+                value={editCurrencyCode}
+                disabled={!isAdmin}
+                onChange={(e) => setEditCurrencyCode(e.target.value)}
+                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 disabled:opacity-60"
+              >
+                {CURRENCY_OPTIONS.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.code} ({c.symbol})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Near-Limit Warning Threshold ({editThreshold}%)
+              </label>
+              <input
+                type="range"
+                min={60}
+                max={95}
+                step={1}
+                disabled={!isAdmin}
+                value={editThreshold}
+                onChange={(e) => setEditThreshold(Number(e.target.value))}
+                className="w-full accent-teal-700 mt-2.5 disabled:opacity-60"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-4 pt-1">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                disabled={!isAdmin}
+                checked={editShowJoint}
+                onChange={(e) => setEditShowJoint(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              <span>Show Joint Expenses</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                disabled={!isAdmin}
+                checked={editShowPersonal}
+                onChange={(e) => setEditShowPersonal(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              <span>Show Personal Expenses</span>
+            </label>
+          </div>
+
+          {isAdmin && settingsDirty && (
+            <button
+              type="submit"
+              className="min-h-[42px] px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold"
+            >
+              Save Workspace Settings to Drive
+            </button>
+          )}
+        </form>
+      </section>
+
+      {/* Drive Categories Mirror (Zero Hardcoded Defaults) */}
+      <section className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FolderKanban className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              Drive Categories
+            </h2>
+          </div>
+          <span className="font-numeric text-xs text-slate-500 dark:text-slate-400">
+            {workspace.categories.length} synced
+          </span>
+        </div>
+
+        {workspace.categories.length === 0 ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            No categories found in {DRIVE_WORKSPACE_FILENAME}. Create a joint category from Home or when adding a transaction.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto -mx-2 px-2">
+            {workspace.categories.map((cat) => (
+              <div key={cat.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <div
+                    className={`font-semibold truncate ${
+                      cat.isArchived
+                        ? 'line-through text-slate-400'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    {cat.name}
+                  </div>
+                  <div className="text-[11px] font-numeric text-slate-500 dark:text-slate-400 truncate">
+                    {cat.scope} · {cat.id}
+                    {cat.isArchived ? ' · Archived' : ''}
+                  </div>
+                </div>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleArchiveCategory(cat)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1 shrink-0"
+                  >
+                    {cat.isArchived ? (
+                      <>
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Restore</span>
+                      </>
+                    ) : (
+                      <>
+                        <Archive className="w-3 h-3" />
+                        <span>Archive</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Appearance & PWA Install */}
       <section className="rounded-3xl bg-white dark:bg-[#131A22] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-              Appearance
+              Device Appearance
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Choose Light or Dark theme
+              Workspace default: {workspace.settings.themeMode}
             </p>
           </div>
           <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800">
@@ -215,7 +510,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             type="search"
             value={auditSearch}
             onChange={(e) => setAuditSearch(e.target.value)}
-            placeholder="Filter by action, member, or summary…"
+            placeholder="Filter by entity, action, or member…"
             className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
           />
         </div>
@@ -226,7 +521,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </p>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[380px] overflow-y-auto -mx-2 px-2">
-            {filteredAuditLogs.slice(0, 50).map((entry) => {
+            {filteredAuditLogs.slice(0, 60).map((entry) => {
               const isOpen = expandedAuditId === entry.id;
               return (
                 <div key={entry.id} className="py-3">
@@ -237,14 +532,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                        {entry.summary || entry.action.replace(/_/g, ' ')}
+                        {entry.entitySummary || `${entry.entityType} ${entry.action}`}
                       </div>
                       <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5">
-                        <span>{entry.action.replace(/_/g, ' ')}</span>
+                        <span>
+                          {entry.entityType} · {entry.action}
+                        </span>
                         <span aria-hidden="true">·</span>
-                        <span>{entry.actorName}</span>
+                        <span>{entry.actorName || entry.actorId}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-numeric">{new Date(entry.timestamp).toLocaleString()}</span>
+                        <span className="font-numeric">
+                          {entry.timestamp ? new Date(entry.timestamp).toLocaleString() : '—'}
+                        </span>
                       </div>
                     </div>
                     <span className="text-slate-400 mt-1 shrink-0">
@@ -253,19 +552,25 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </button>
 
                   {isOpen && (
-                    <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
-                      <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-2.5">
-                        <div className="font-semibold text-slate-500 dark:text-slate-400 mb-1">Before</div>
-                        <pre className="font-numeric text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-all">
-                          {entry.before ? JSON.stringify(entry.before, null, 2) : 'None'}
-                        </pre>
-                      </div>
-                      <div className="rounded-xl bg-teal-50/50 dark:bg-teal-950/30 p-2.5">
-                        <div className="font-semibold text-teal-800 dark:text-teal-300 mb-1">After</div>
-                        <pre className="font-numeric text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all">
-                          {entry.after ? JSON.stringify(entry.after, null, 2) : 'None'}
-                        </pre>
-                      </div>
+                    <div className="mt-2 rounded-xl bg-slate-50 dark:bg-slate-900 p-3 text-[11px] space-y-1.5">
+                      {entry.changes.length === 0 ? (
+                        <div className="text-slate-500 dark:text-slate-400">No field diffs recorded.</div>
+                      ) : (
+                        entry.changes.map((diff, idx) => (
+                          <div key={idx} className="font-numeric text-slate-700 dark:text-slate-300 break-words">
+                            <span className="font-semibold">{diff.field}:</span>{' '}
+                            <span className="text-slate-500">{diff.oldValue || '∅'}</span> →{' '}
+                            <span className="text-teal-700 dark:text-teal-400 font-semibold">
+                              {diff.newValue || '∅'}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                      {entry.note && (
+                        <div className="text-slate-600 dark:text-slate-300 pt-1 border-t border-slate-200 dark:border-slate-800">
+                          Note: {entry.note}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -283,7 +588,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {activeMember.name}
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {activeMember.email} · {isAdmin ? 'Admin' : 'Member'} · {activeMember.inviteStatus}
+              {activeMember.email || 'Record-only'} · {isAdmin ? 'Admin' : 'Member'} · {activeMember.role}
             </div>
           </div>
         </div>

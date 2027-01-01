@@ -1,17 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, X } from 'lucide-react';
 import {
   AuditLogEntry,
-  Expense,
-  ExpenseScope,
-  JOINT_ACCOUNT_ID,
-  KinLedgerData,
-  Member,
+  CategoryScope,
+  ExpenseCategory,
+  FieldDiff,
+  HouseholdMember,
+  PAYMENT_METHODS,
+  PAYMENT_SOURCE_JOINT_POOL,
+  PaymentMethod,
   PendingDriveWrite,
+  TRANSACTION_STATUSES,
+  Transaction,
+  TransactionStatus,
+  WorkspaceSnapshot,
+  nowUtcIso,
 } from '../types/kinledger';
 import {
+  buildCategoryMap,
   formatCurrency,
-  getSharedCategories,
   getTodayLocalISO,
   isFutureDate,
 } from '../utils/finance';
@@ -19,65 +26,132 @@ import { generateId } from '../utils/crypto';
 
 interface ExpenseFormModalProps {
   isOpen: boolean;
-  ledger: KinLedgerData;
-  activeMember: Member;
-  editingExpense: Expense | null;
-  presetCategory?: string;
+  workspace: WorkspaceSnapshot;
+  activeMember: HouseholdMember;
+  editingTransaction: Transaction | null;
+  presetCategoryId?: string;
   onClose: () => void;
   onRequestDriveWrite: (write: PendingDriveWrite) => void;
 }
 
+const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
+  AUTO_PAY: 'Auto Pay',
+  DEBIT_CARD: 'Debit Card',
+  CREDIT_CARD: 'Credit Card',
+  CASH: 'Cash',
+  BANK_TRANSFER: 'Bank Transfer',
+};
+
+const STATUS_LABELS: Record<TransactionStatus, string> = {
+  PAID: 'Paid',
+  PENDING: 'Pending',
+  SCHEDULED: 'Scheduled',
+};
+
 export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
   isOpen,
-  ledger,
+  workspace,
   activeMember,
-  editingExpense,
-  presetCategory,
+  editingTransaction,
+  presetCategoryId,
   onClose,
   onRequestDriveWrite,
 }) => {
   const todayISO = getTodayLocalISO();
+  const { currencyCode, currencySymbol } = workspace.settings;
+  const fmt = (val: number) => formatCurrency(val, currencyCode, currencySymbol);
+
+  const categoryMap = useMemo(() => buildCategoryMap(workspace), [workspace]);
+  const activeMembers = useMemo(
+    () => workspace.members.filter((m) => m.isActive),
+    [workspace.members]
+  );
+  const memberNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    map.set(PAYMENT_SOURCE_JOINT_POOL, 'Joint Pool');
+    for (const m of workspace.members) {
+      map.set(m.id, m.name);
+    }
+    return map;
+  }, [workspace.members]);
 
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(todayISO);
-  const [scope, setScope] = useState<ExpenseScope>('JOINT');
-  const [category, setCategory] = useState('');
+  const [scope, setScope] = useState<CategoryScope>('JOINT');
+  const [categoryId, setCategoryId] = useState('');
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [newCategoryOwnerId, setNewCategoryOwnerId] = useState(activeMember.id);
   const [description, setDescription] = useState('');
-  const [paidByMemberId, setPaidByMemberId] = useState<string>(JOINT_ACCOUNT_ID);
-  const [forMemberId, setForMemberId] = useState<string>('');
-  const [notes, setNotes] = useState('');
+  const [paymentSourceId, setPaymentSourceId] = useState<string>(PAYMENT_SOURCE_JOINT_POOL);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('DEBIT_CARD');
+  const [status, setStatus] = useState<TransactionStatus>('PAID');
+  const [remark, setRemark] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  const categoriesForScope = useMemo(
+    () => workspace.categories.filter((c) => !c.isArchived && c.scope === scope),
+    [workspace.categories, scope]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
-    if (editingExpense) {
-      setAmount(String(editingExpense.amount));
-      setDate(editingExpense.date);
-      setScope(editingExpense.scope);
-      setCategory(editingExpense.category);
-      setDescription(editingExpense.description);
-      setPaidByMemberId(editingExpense.paidByMemberId);
-      setForMemberId(editingExpense.forMemberId || '');
-      setNotes(editingExpense.notes || '');
+    setNewCategoryName('');
+    setNewCategoryOwnerId(activeMember.id);
+
+    if (editingTransaction) {
+      const cat = categoryMap.get(editingTransaction.categoryId);
+      const resolvedScope: CategoryScope = cat?.scope || 'JOINT';
+      setAmount(String(editingTransaction.amount));
+      setDate(editingTransaction.date || todayISO);
+      setScope(resolvedScope);
+      setCategoryId(editingTransaction.categoryId);
+      setDescription(editingTransaction.description);
+      setPaymentSourceId(editingTransaction.paymentSourceId || PAYMENT_SOURCE_JOINT_POOL);
+      setPaymentMethod(editingTransaction.paymentMethod || 'DEBIT_CARD');
+      setStatus(editingTransaction.status || 'PAID');
+      setRemark(editingTransaction.remark || '');
     } else {
+      const presetCat = presetCategoryId ? categoryMap.get(presetCategoryId) : undefined;
+      const initialScope: CategoryScope = presetCat?.scope || 'JOINT';
+      const matchingCats = workspace.categories.filter(
+        (c) => !c.isArchived && c.scope === initialScope
+      );
       setAmount('');
       setDate(getTodayLocalISO());
-      setScope('JOINT');
-      setCategory(presetCategory || '');
+      setScope(initialScope);
+      setCategoryId(presetCat?.id || matchingCats[0]?.id || '');
       setDescription('');
-      setPaidByMemberId(JOINT_ACCOUNT_ID);
-      setForMemberId(activeMember.id);
-      setNotes('');
+      setPaymentSourceId(
+        initialScope === 'PERSONAL' ? activeMember.id : PAYMENT_SOURCE_JOINT_POOL
+      );
+      setPaymentMethod('DEBIT_CARD');
+      setStatus('PAID');
+      setRemark('');
     }
-  }, [isOpen, editingExpense, presetCategory, activeMember.id]);
+  }, [isOpen, editingTransaction, presetCategoryId, activeMember.id, categoryMap, workspace.categories, todayISO]);
 
-  const suggestedCategories = useMemo(
-    () => getSharedCategories(ledger, scope).map((c) => c.name),
-    [ledger, scope]
-  );
+  // Keep categoryId aligned when user switches scope tab
+  const handleScopeChange = (nextScope: CategoryScope) => {
+    setScope(nextScope);
+    const nextCats = workspace.categories.filter((c) => !c.isArchived && c.scope === nextScope);
+    if (nextScope === 'PERSONAL') {
+      const ownPersonal = nextCats.find((c) => c.ownerMemberId === activeMember.id);
+      setCategoryId(ownPersonal?.id || nextCats[0]?.id || '');
+      if (paymentSourceId === PAYMENT_SOURCE_JOINT_POOL) {
+        setPaymentSourceId(activeMember.id);
+      }
+    } else {
+      setCategoryId(nextCats[0]?.id || '');
+      if (!editingTransaction) {
+        setPaymentSourceId(PAYMENT_SOURCE_JOINT_POOL);
+      }
+    }
+  };
 
   if (!isOpen) return null;
+
+  const isCreatingNewCategory = categoriesForScope.length === 0 || categoryId === '__NEW__';
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,128 +164,226 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
     }
 
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      setError('Choose a valid expense date.');
+      setError('Choose a valid date (YYYY-MM-DD).');
       return;
     }
 
-    // Strictly block future-dated expense logging
     if (isFutureDate(date)) {
-      setError(`Future-dated expenses are blocked. Choose ${todayISO} or an earlier date.`);
+      setError(`Future-dated transactions are blocked. Choose ${todayISO} or an earlier date.`);
       return;
     }
 
-    const cleanCategory = category.trim();
-    if (!cleanCategory) {
-      setError('Enter or select a category.');
+    if (isCreatingNewCategory && !newCategoryName.trim()) {
+      setError('Enter a name for the new category.');
+      return;
+    }
+    if (!isCreatingNewCategory && !categoryId) {
+      setError('Select a category from your Google Drive workspace.');
       return;
     }
 
-    const cleanDesc = description.trim() || cleanCategory;
-    const nowIso = new Date().toISOString();
-    const resolvedPaidBy = scope === 'PERSONAL' && paidByMemberId === JOINT_ACCOUNT_ID ? activeMember.id : paidByMemberId;
-    const resolvedForMember = scope === 'PERSONAL' ? forMemberId || activeMember.id : undefined;
+    const monthKey = date.slice(0, 7);
+    const resolvedCategoryObj = !isCreatingNewCategory ? categoryMap.get(categoryId) : null;
+    const displayCategoryName = isCreatingNewCategory
+      ? newCategoryName.trim()
+      : resolvedCategoryObj?.name || categoryId;
+    const cleanDesc = description.trim() || displayCategoryName;
+    const cleanRemark = remark.trim();
 
-    if (editingExpense) {
+    if (editingTransaction) {
       onRequestDriveWrite({
-        title: 'Update Expense in Google Drive',
+        title: 'Update Transaction in Google Drive',
         description:
-          'Save your edits to this expense using pull-before-write merge and record full before/after audit traceability.',
+          'Save your edits to kinledger_workspace.json using pull-before-write merge and log field diffs.',
         details: [
-          `${cleanDesc} · ${formatCurrency(parsedAmount, ledger.currency)}`,
-          `Category: ${cleanCategory} · Date: ${date} · ${scope === 'JOINT' ? 'Joint' : 'Personal'}`,
+          `${cleanDesc} · ${fmt(parsedAmount)}`,
+          `Category: ${displayCategoryName} (${scope}) · Date: ${date}`,
+          `Paid from: ${memberNameMap.get(paymentSourceId) || paymentSourceId} · ${PAYMENT_METHOD_LABELS[paymentMethod]}`,
         ],
         confirmLabel: 'Save Changes',
         mutate: (remote) => {
-          const before = remote.expenses.find((x) => x.id === editingExpense.id) || editingExpense;
-          const matchedCat = remote.categories.find(
-            (c) => !c.isDeleted && c.scope === scope && c.name.toLowerCase() === cleanCategory.toLowerCase()
-          );
-          const resolvedCategoryName = matchedCat?.name || cleanCategory;
-          const after: Expense = {
+          const nowUtc = nowUtcIso();
+          let nextCategories = remote.categories;
+          let finalCategoryId = categoryId;
+          let finalCategoryName = displayCategoryName;
+
+          if (isCreatingNewCategory) {
+            const createdCat: ExpenseCategory = {
+              id: generateId('cat'),
+              name: newCategoryName.trim(),
+              scope,
+              ownerMemberId: scope === 'PERSONAL' ? newCategoryOwnerId || activeMember.id : null,
+              iconKey: scope === 'PERSONAL' ? 'person' : 'category',
+              isArchived: false,
+              lastModifiedAt: nowUtc,
+            };
+            nextCategories = [...remote.categories, createdCat];
+            finalCategoryId = createdCat.id;
+            finalCategoryName = createdCat.name;
+          }
+
+          const before =
+            remote.transactions.find((t) => t.id === editingTransaction.id) || editingTransaction;
+
+          const after: Transaction = {
             ...before,
             date,
-            amount: parsedAmount,
-            category: resolvedCategoryName,
-            categoryId: matchedCat ? matchedCat.id : before.category === resolvedCategoryName ? before.categoryId : undefined,
-            scope,
-            paidByMemberId: resolvedPaidBy,
-            forMemberId: resolvedForMember,
+            monthKey,
             description: cleanDesc,
-            notes: notes.trim() || undefined,
-            updatedAt: nowIso,
+            categoryId: finalCategoryId,
+            paymentSourceId,
+            amount: parsedAmount,
+            paymentMethod,
+            status,
+            remark: cleanRemark,
+            lastModifiedBy: activeMember.id,
+            lastModifiedByName: activeMember.name,
+            lastModifiedAt: nowUtc,
           };
+
+          const changes: FieldDiff[] = [];
+          if (before.amount !== after.amount) {
+            changes.push({
+              field: 'amount',
+              oldValue: before.amount.toFixed(2),
+              newValue: after.amount.toFixed(2),
+            });
+          }
+          if (before.date !== after.date) {
+            changes.push({ field: 'date', oldValue: before.date, newValue: after.date });
+          }
+          if (before.description !== after.description) {
+            changes.push({
+              field: 'description',
+              oldValue: before.description,
+              newValue: after.description,
+            });
+          }
+          if (before.categoryId !== after.categoryId) {
+            changes.push({
+              field: 'categoryId',
+              oldValue: before.categoryId,
+              newValue: after.categoryId,
+            });
+          }
+          if (before.paymentSourceId !== after.paymentSourceId) {
+            changes.push({
+              field: 'paymentSourceId',
+              oldValue: before.paymentSourceId,
+              newValue: after.paymentSourceId,
+            });
+          }
+          if (before.paymentMethod !== after.paymentMethod) {
+            changes.push({
+              field: 'paymentMethod',
+              oldValue: before.paymentMethod,
+              newValue: after.paymentMethod,
+            });
+          }
+          if (before.status !== after.status) {
+            changes.push({ field: 'status', oldValue: before.status, newValue: after.status });
+          }
+          if (before.remark !== after.remark) {
+            changes.push({ field: 'remark', oldValue: before.remark, newValue: after.remark });
+          }
+
           const audit: AuditLogEntry = {
             id: generateId('aud'),
-            timestamp: nowIso,
-            actorEmail: activeMember.email,
+            timestamp: nowUtc,
+            actorId: activeMember.id,
             actorName: activeMember.name,
-            action: 'EXPENSE_UPDATED',
-            entityType: 'EXPENSE',
+            entityType: 'TRANSACTION',
             entityId: after.id,
-            summary: `Updated ${resolvedCategoryName} expense to ${formatCurrency(parsedAmount, remote.currency)} on ${date}`,
-            before: { ...before },
-            after: { ...after },
+            entitySummary: `${cleanDesc} (${finalCategoryName})`,
+            action: 'UPDATE',
+            changes,
+            note: cleanRemark,
           };
+
           return {
             ...remote,
-            expenses: remote.expenses.map((x) => (x.id === after.id ? after : x)),
+            categories: nextCategories,
+            transactions: remote.transactions.map((t) => (t.id === after.id ? after : t)),
             auditLogs: [audit, ...remote.auditLogs],
           };
         },
         onSuccess: () => onClose(),
       });
     } else {
-      const newId = generateId('exp');
+      const newId = generateId('tx');
       onRequestDriveWrite({
-        title: 'Log Expense to Google Drive',
+        title: 'Log Transaction to Google Drive',
         description:
-          'Add this new expense to your shared KinLedger JSON file with pull-before-write merging and audit logging.',
+          'Add this transaction to kinledger_workspace.json using pull-before-write merge.',
         details: [
-          `${cleanDesc} · ${formatCurrency(parsedAmount, ledger.currency)}`,
-          `Category: ${cleanCategory} · Date: ${date} · ${scope === 'JOINT' ? 'Joint' : 'Personal'}`,
+          `${cleanDesc} · ${fmt(parsedAmount)}`,
+          `Category: ${displayCategoryName} (${scope}) · Date: ${date}`,
+          `Paid from: ${memberNameMap.get(paymentSourceId) || paymentSourceId} · ${PAYMENT_METHOD_LABELS[paymentMethod]}`,
         ],
-        confirmLabel: 'Log Expense',
+        confirmLabel: 'Log Transaction',
         mutate: (remote) => {
-          const matchedCat = remote.categories.find(
-            (c) => !c.isDeleted && c.scope === scope && c.name.toLowerCase() === cleanCategory.toLowerCase()
-          );
-          const resolvedCategoryName = matchedCat?.name || cleanCategory;
-          const newExpense: Expense = {
+          const nowUtc = nowUtcIso();
+          let nextCategories = remote.categories;
+          let finalCategoryId = categoryId;
+          let finalCategoryName = displayCategoryName;
+
+          if (isCreatingNewCategory) {
+            const createdCat: ExpenseCategory = {
+              id: generateId('cat'),
+              name: newCategoryName.trim(),
+              scope,
+              ownerMemberId: scope === 'PERSONAL' ? newCategoryOwnerId || activeMember.id : null,
+              iconKey: scope === 'PERSONAL' ? 'person' : 'category',
+              isArchived: false,
+              lastModifiedAt: nowUtc,
+            };
+            nextCategories = [...remote.categories, createdCat];
+            finalCategoryId = createdCat.id;
+            finalCategoryName = createdCat.name;
+          }
+
+          const newTx: Transaction = {
             id: newId,
             date,
-            amount: parsedAmount,
-            category: resolvedCategoryName,
-            categoryId: matchedCat?.id,
-            scope,
-            paidByMemberId: resolvedPaidBy,
-            forMemberId: resolvedForMember,
+            monthKey,
             description: cleanDesc,
-            notes: notes.trim() || undefined,
+            categoryId: finalCategoryId,
+            paymentSourceId,
+            amount: parsedAmount,
+            paymentMethod,
+            status,
+            remark: cleanRemark,
+            createdBy: activeMember.id,
+            createdByName: activeMember.name,
+            createdAt: nowUtc,
+            lastModifiedBy: activeMember.id,
+            lastModifiedByName: activeMember.name,
+            lastModifiedAt: nowUtc,
             isDeleted: false,
-            deletedAt: null,
-            deletedBy: null,
-            createdBy: activeMember.email,
-            createdAt: nowIso,
-            updatedAt: nowIso,
           };
+
           const audit: AuditLogEntry = {
             id: generateId('aud'),
-            timestamp: nowIso,
-            actorEmail: activeMember.email,
+            timestamp: nowUtc,
+            actorId: activeMember.id,
             actorName: activeMember.name,
-            action: 'EXPENSE_CREATED',
-            entityType: 'EXPENSE',
+            entityType: 'TRANSACTION',
             entityId: newId,
-            summary: `Logged ${scope.toLowerCase()} ${resolvedCategoryName} expense of ${formatCurrency(
-              parsedAmount,
-              remote.currency
-            )} on ${date}`,
-            before: null,
-            after: { ...newExpense },
+            entitySummary: `${cleanDesc} (${finalCategoryName})`,
+            action: 'CREATE',
+            changes: [
+              { field: 'amount', oldValue: '', newValue: parsedAmount.toFixed(2) },
+              { field: 'categoryId', oldValue: '', newValue: finalCategoryId },
+              { field: 'paymentSourceId', oldValue: '', newValue: paymentSourceId },
+              { field: 'date', oldValue: '', newValue: date },
+            ],
+            note: cleanRemark,
           };
+
           return {
             ...remote,
-            expenses: [newExpense, ...remote.expenses],
+            categories: nextCategories,
+            transactions: [newTx, ...remote.transactions],
             auditLogs: [audit, ...remote.auditLogs],
           };
         },
@@ -232,7 +404,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
           <div className="w-10 h-1 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto mb-3 sm:hidden" />
           <div className="flex items-center justify-between gap-2">
             <h2 id="expense-form-title" className="text-base font-bold text-slate-900 dark:text-slate-100">
-              {editingExpense ? 'Edit Expense' : 'Add Expense'}
+              {editingTransaction ? 'Edit Transaction' : 'Add Expense'}
             </h2>
             <button
               type="button"
@@ -250,10 +422,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
           <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800">
             <button
               type="button"
-              onClick={() => {
-                setScope('JOINT');
-                if (!editingExpense) setPaidByMemberId(JOINT_ACCOUNT_ID);
-              }}
+              onClick={() => handleScopeChange('JOINT')}
               className={`min-h-[40px] rounded-lg text-xs font-semibold transition ${
                 scope === 'JOINT'
                   ? 'bg-white dark:bg-[#1B2430] text-slate-900 dark:text-slate-100 shadow-xs'
@@ -264,11 +433,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setScope('PERSONAL');
-                if (paidByMemberId === JOINT_ACCOUNT_ID) setPaidByMemberId(activeMember.id);
-                if (!forMemberId) setForMemberId(activeMember.id);
-              }}
+              onClick={() => handleScopeChange('PERSONAL')}
               className={`min-h-[40px] rounded-lg text-xs font-semibold transition ${
                 scope === 'PERSONAL'
                   ? 'bg-white dark:bg-[#1B2430] text-slate-900 dark:text-slate-100 shadow-xs'
@@ -283,7 +448,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="exp-amount" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Amount ({ledger.currency})
+                Amount ({currencyCode})
               </label>
               <input
                 id="exp-amount"
@@ -315,43 +480,96 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
             </div>
           </div>
 
-          {/* Category */}
+          {/* Category (strictly from Drive JSON categories) */}
           <div>
             <label htmlFor="exp-category" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Category
+              {scope === 'JOINT' ? 'Joint Category' : 'Personal Category'} (from Drive)
             </label>
-            <input
-              id="exp-category"
-              type="text"
-              required
-              list="kinledger-category-suggestions"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-              placeholder="Select or enter category"
-              className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
-            />
-            <datalist id="kinledger-category-suggestions">
-              {suggestedCategories.map((cat) => (
-                <option key={cat} value={cat} />
-              ))}
-            </datalist>
-            {suggestedCategories.length > 0 && (
-              <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {suggestedCategories.map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setCategory(cat)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition ${
-                      category === cat
-                        ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                    }`}
+
+            {categoriesForScope.length === 0 ? (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>No {scope.toLowerCase()} categories found in Drive JSON</span>
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  placeholder={`Create new ${scope.toLowerCase()} category name`}
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                />
+                {scope === 'PERSONAL' && (
+                  <select
+                    value={newCategoryOwnerId}
+                    onChange={(e) => setNewCategoryOwnerId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                   >
-                    {cat}
-                  </button>
-                ))}
+                    {activeMembers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        Owner: {m.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
+            ) : (
+              <>
+                <select
+                  id="exp-category"
+                  required
+                  value={categoryId}
+                  onChange={(e) => setCategoryId(e.target.value)}
+                  className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                >
+                  {editingTransaction &&
+                    !categoriesForScope.some((c) => c.id === editingTransaction.categoryId) && (
+                      <option value={editingTransaction.categoryId}>
+                        Unrecognized ID ({editingTransaction.categoryId})
+                      </option>
+                    )}
+                  {categoriesForScope.map((cat) => {
+                    const ownerLabel =
+                      cat.scope === 'PERSONAL' && cat.ownerMemberId
+                        ? ` (${memberNameMap.get(cat.ownerMemberId) || cat.ownerMemberId})`
+                        : '';
+                    return (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.name}
+                        {ownerLabel}
+                      </option>
+                    );
+                  })}
+                  <option value="__NEW__">+ Create new {scope.toLowerCase()} category…</option>
+                </select>
+
+                {categoryId === '__NEW__' && (
+                  <div className="mt-2.5 space-y-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3">
+                    <input
+                      type="text"
+                      required
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      placeholder={`New ${scope.toLowerCase()} category name`}
+                      className="w-full min-h-[42px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131A22] text-sm text-slate-900 dark:text-slate-100"
+                    />
+                    {scope === 'PERSONAL' && (
+                      <select
+                        value={newCategoryOwnerId}
+                        onChange={(e) => setNewCategoryOwnerId(e.target.value)}
+                        className="w-full min-h-[42px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131A22] text-xs text-slate-900 dark:text-slate-100"
+                      >
+                        {activeMembers.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            Owner: {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -365,68 +583,81 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="Merchant or short note"
+              placeholder="Merchant or short description"
               className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
             />
           </div>
 
-          {/* Paid By & For Member */}
-          <div className={scope === 'PERSONAL' ? 'grid grid-cols-2 gap-3' : ''}>
+          {/* Payment Source (JOINT_POOL or memberId) */}
+          <div>
+            <label htmlFor="exp-paidby" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Payment Source
+            </label>
+            <select
+              id="exp-paidby"
+              value={paymentSourceId}
+              onChange={(e) => setPaymentSourceId(e.target.value)}
+              className="w-full min-h-[46px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+            >
+              <option value={PAYMENT_SOURCE_JOINT_POOL}>Joint Pool</option>
+              {activeMembers.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} {m.id === activeMember.id ? '(You)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Payment Method & Status */}
+          <div className="grid grid-cols-2 gap-3">
             <div>
-              <label htmlFor="exp-paidby" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Paid By
+              <label htmlFor="exp-method" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Payment Method
               </label>
               <select
-                id="exp-paidby"
-                value={paidByMemberId}
-                onChange={(e) => setPaidByMemberId(e.target.value)}
+                id="exp-method"
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
                 className="w-full min-h-[46px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
               >
-                <option value={JOINT_ACCOUNT_ID}>Joint Account</option>
-                {ledger.members
-                  .filter((m) => m.inviteStatus !== 'DISABLED')
-                  .map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} {m.id === activeMember.id ? '(You)' : ''}
-                    </option>
-                  ))}
+                {PAYMENT_METHODS.map((pm) => (
+                  <option key={pm} value={pm}>
+                    {PAYMENT_METHOD_LABELS[pm]}
+                  </option>
+                ))}
               </select>
             </div>
 
-            {scope === 'PERSONAL' && (
-              <div>
-                <label htmlFor="exp-formember" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  For Member
-                </label>
-                <select
-                  id="exp-formember"
-                  value={forMemberId || activeMember.id}
-                  onChange={(e) => setForMemberId(e.target.value)}
-                  className="w-full min-h-[46px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                >
-                  {ledger.members
-                    .filter((m) => m.inviteStatus !== 'DISABLED')
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} {m.id === activeMember.id ? '(You)' : ''}
-                      </option>
-                    ))}
-                </select>
-              </div>
-            )}
+            <div>
+              <label htmlFor="exp-status" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Status
+              </label>
+              <select
+                id="exp-status"
+                value={status}
+                onChange={(e) => setStatus(e.target.value as TransactionStatus)}
+                className="w-full min-h-[46px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              >
+                {TRANSACTION_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {STATUS_LABELS[st]}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          {/* Notes */}
+          {/* Remark */}
           <div>
-            <label htmlFor="exp-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Notes (optional)
+            <label htmlFor="exp-remark" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Remark (optional)
             </label>
             <textarea
-              id="exp-notes"
+              id="exp-remark"
               rows={2}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="Receipt reference or split details"
+              value={remark}
+              onChange={(e) => setRemark(e.target.value)}
+              placeholder="Receipt reference or note"
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
             />
           </div>
@@ -450,7 +681,7 @@ export const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({
               type="submit"
               className="flex-1 min-h-[48px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold"
             >
-              {editingExpense ? 'Review & Save' : 'Review & Log'}
+              {editingTransaction ? 'Review & Save' : 'Review & Log'}
             </button>
           </div>
         </form>

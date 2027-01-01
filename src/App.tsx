@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Home,
   Loader2,
@@ -12,11 +13,14 @@ import {
 } from 'lucide-react';
 import {
   AuditLogEntry,
-  Expense,
-  KinLedgerData,
-  Member,
+  DRIVE_WORKSPACE_FILENAME,
+  HouseholdMember,
+  INVITE_STATUS_ACTIVE,
   NavTab,
   PendingDriveWrite,
+  Transaction,
+  WorkspaceSnapshot,
+  nowUtcIso,
 } from './types/kinledger';
 import {
   AuthProviderMode,
@@ -31,11 +35,11 @@ import {
   DriveApiError,
   bootstrapDriveFileIdFromUrl,
   clearLinkedFileId,
-  createEmptyLedgerOnDrive,
+  createEmptyWorkspaceOnDrive,
   getLastSyncedAt,
-  loadCachedLedger,
-  pullLedgerFromDrive,
-  pushLedgerWithMerge,
+  grantDriveEditorAccess,
+  pullWorkspaceFromDrive,
+  pushWorkspaceWithMerge,
   saveLinkedFileId,
 } from './services/driveSync';
 import { getCurrentMonthISO } from './utils/finance';
@@ -54,6 +58,12 @@ const REMEMBERED_MEMBER_KEY = 'kinledger_remembered_member_id';
 
 export default function App() {
   // Theme state (Light / Dark)
+  const [hasLocalThemeOverride, setHasLocalThemeOverride] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const stored = localStorage.getItem(THEME_STORAGE_KEY);
+    return stored === 'dark' || stored === 'light';
+  });
+
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
@@ -68,12 +78,17 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.setAttribute('content', theme === 'dark' ? '#0B0F14' : '#0F766E');
     }
   }, [theme]);
+
+  const handleToggleTheme = (next: 'light' | 'dark') => {
+    setHasLocalThemeOverride(true);
+    localStorage.setItem(THEME_STORAGE_KEY, next);
+    setTheme(next);
+  };
 
   // Automatic fileId linking from URL hash/query on launch
   const [autoLinkedFromUrl, setAutoLinkedFromUrl] = useState(false);
@@ -84,7 +99,6 @@ export default function App() {
         /[?&](?:fileId|fileid)=/i.test(window.location.search));
     const resolved = bootstrapDriveFileIdFromUrl();
     if (hadUrlFileId && resolved) {
-      // Mark asynchronously after initial state
       queueMicrotask(() => setAutoLinkedFromUrl(true));
     }
     return resolved;
@@ -97,29 +111,44 @@ export default function App() {
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
-  // Ledger & Member session state
-  const [ledger, setLedger] = useState<KinLedgerData | null>(null);
+  // Workspace & Member session state (zero localStorage ledger caching)
+  const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
+  const [schemaWarnings, setSchemaWarnings] = useState<string[]>([]);
+  const [warningsDismissed, setWarningsDismissed] = useState(false);
   const [isLoadingFile, setIsLoadingFile] = useState(false);
-  const [activeMember, setActiveMember] = useState<Member | null>(null);
+  const [activeMember, setActiveMember] = useState<HouseholdMember | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => getLastSyncedAt());
   const [isSyncing, setIsSyncing] = useState(false);
   const [justSynced, setJustSynced] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const lastVisibilitySyncRef = useRef<number>(0);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const lastFocusSyncRef = useRef<number>(0);
 
   // Navigation & Shared UI state
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedMonth, setSelectedMonth] = useState<string>(getCurrentMonthISO());
   const [showExpenseForm, setShowExpenseForm] = useState(false);
-  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
-  const [presetCategory, setPresetCategory] = useState<string | undefined>(undefined);
+  const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
+  const [presetCategoryId, setPresetCategoryId] = useState<string | undefined>(undefined);
 
-  // Explicit Google Drive write confirmation modal state
+  // Explicit Google Drive write / permission confirmation modal state
   const [pendingWrite, setPendingWrite] = useState<PendingDriveWrite | null>(null);
+  const [pendingShareMember, setPendingShareMember] = useState<HouseholdMember | null>(null);
   const [isWritingDrive, setIsWritingDrive] = useState(false);
   const [writeError, setWriteError] = useState<string | null>(null);
 
-  // Initialize Firebase auth state listener
+  // Apply workspace themeMode default if user has no explicit local override
+  useEffect(() => {
+    if (!workspace || hasLocalThemeOverride) return;
+    const mode = workspace.settings.themeMode;
+    if (mode === 'DARK') {
+      setTheme('dark');
+    } else if (mode === 'LIGHT') {
+      setTheme('light');
+    }
+  }, [workspace, hasLocalThemeOverride]);
+
+  // Initialize Google auth state listener
   useEffect(() => {
     const unsub = initAuth(
       (user, token) => {
@@ -136,19 +165,27 @@ export default function App() {
     return unsub;
   }, []);
 
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3500);
+  }, []);
+
   const handleAuthExpired = useCallback((message?: string) => {
     clearInMemoryToken();
     setAccessToken(null);
     setGoogleUser(null);
     setPendingWrite(null);
+    setPendingShareMember(null);
     setAuthNotice(message || 'Your Google Drive session expired. Sign in again to continue syncing.');
   }, []);
 
-  const hydrateMemberSessionIfRemembered = useCallback((data: KinLedgerData) => {
+  const hydrateMemberSessionIfRemembered = useCallback((data: WorkspaceSnapshot) => {
     const rememberedId = localStorage.getItem(REMEMBERED_MEMBER_KEY);
     if (!rememberedId) return;
     const found = data.members.find(
-      (m) => m.id === rememberedId && m.passwordHash != null && m.inviteStatus !== 'DISABLED'
+      (m) => m.id === rememberedId && m.isActive && m.passwordHash != null
     );
     if (found) {
       setActiveMember(found);
@@ -161,26 +198,22 @@ export default function App() {
       setSyncError(null);
       setAuthNotice(null);
       try {
-        const data = await pullLedgerFromDrive(fileId, token);
-        setLedger(data);
+        const loaded = await pullWorkspaceFromDrive(fileId, token);
+        setWorkspace(loaded.snapshot);
+        setSchemaWarnings(loaded.warnings);
+        if (loaded.warnings.length > 0) setWarningsDismissed(false);
         setLastSyncedAt(getLastSyncedAt());
-        hydrateMemberSessionIfRemembered(data);
-        return data;
+        hydrateMemberSessionIfRemembered(loaded.snapshot);
+        return loaded.snapshot;
       } catch (err) {
         if (err instanceof DriveApiError && err.status === 401) {
           handleAuthExpired(err.message);
           return null;
         }
-        // Fallback to cached ledger ONLY when offline
-        if (!navigator.onLine) {
-          const cached = loadCachedLedger();
-          if (cached) {
-            setLedger(cached);
-            hydrateMemberSessionIfRemembered(cached);
-            return cached;
-          }
-        }
-        const msg = err instanceof Error ? err.message : 'Unable to load the linked KinLedger file.';
+        const msg =
+          err instanceof Error
+            ? err.message
+            : `Unable to load ${DRIVE_WORKSPACE_FILENAME} from Google Drive.`;
         setSyncError(msg);
         setAuthNotice(msg);
         throw err;
@@ -193,20 +226,20 @@ export default function App() {
 
   const lastAutoPullKeyRef = useRef<string | null>(null);
 
-  // Automatically pull file once per (accessToken, linkedFileId) pair to avoid retry loops on 403/404
+  // Automatically pull fresh file once per (accessToken, linkedFileId) pair
   useEffect(() => {
     if (!accessToken || !linkedFileId) {
       lastAutoPullKeyRef.current = null;
       return;
     }
     const pullKey = `${accessToken.slice(0, 12)}::${linkedFileId}`;
-    if (!ledger && !isLoadingFile && lastAutoPullKeyRef.current !== pullKey) {
+    if (!workspace && !isLoadingFile && lastAutoPullKeyRef.current !== pullKey) {
       lastAutoPullKeyRef.current = pullKey;
       pullSharedFile(linkedFileId, accessToken).catch(() => {
-        // Exact HTTP status/message is displayed in authNotice
+        // Exact HTTP status/message is shown in authNotice
       });
     }
-  }, [accessToken, linkedFileId, ledger, isLoadingFile, pullSharedFile]);
+  }, [accessToken, linkedFileId, workspace, isLoadingFile, pullSharedFile]);
 
   const handleRetryLoadFile = async () => {
     const token = getAccessToken() || accessToken;
@@ -215,7 +248,7 @@ export default function App() {
       return;
     }
     await pullSharedFile(linkedFileId, token).catch(() => {
-      // Exact HTTP status/message is displayed in authNotice
+      // Exact HTTP status/message is shown in authNotice
     });
   };
 
@@ -253,51 +286,81 @@ export default function App() {
     }
   };
 
-  const handleCreateEmptyLedger = async (householdName: string, currency: string) => {
+  const handleCreateEmptyWorkspace = async (currencyCode: string) => {
     if (!accessToken || !googleUser) {
       handleAuthExpired();
       return;
     }
-    const created = await createEmptyLedgerOnDrive(
+    const created = await createEmptyWorkspaceOnDrive(
       accessToken,
       googleUser.email,
       googleUser.displayName,
-      householdName,
-      currency
+      currencyCode
     );
     setLinkedFileId(created.fileId);
-    setLedger(created.ledger);
+    setWorkspace(created.result.snapshot);
+    setSchemaWarnings(created.result.warnings);
     setLastSyncedAt(getLastSyncedAt());
   };
 
   const handleRequestDriveWrite = useCallback((write: PendingDriveWrite) => {
     setWriteError(null);
+    setPendingShareMember(null);
     setPendingWrite(write);
   }, []);
 
-  const handleConfirmDriveWrite = async () => {
-    if (!pendingWrite) return;
+  const handleRequestGrantDriveAccess = useCallback((member: HouseholdMember) => {
+    setWriteError(null);
+    setPendingWrite(null);
+    setPendingShareMember(member);
+  }, []);
+
+  const handleConfirmDriveAction = async () => {
     const token = getAccessToken() || accessToken;
     if (!token || !linkedFileId) {
       handleAuthExpired();
       return;
     }
+
+    if (pendingShareMember) {
+      setIsWritingDrive(true);
+      setWriteError(null);
+      try {
+        await grantDriveEditorAccess(linkedFileId, token, pendingShareMember.email);
+        const targetEmail = pendingShareMember.email;
+        setPendingShareMember(null);
+        showToast(`Granted Google Drive editor access to ${targetEmail}`);
+      } catch (err) {
+        if (err instanceof DriveApiError && err.status === 401) {
+          handleAuthExpired(err.message);
+          return;
+        }
+        setWriteError(
+          err instanceof Error ? err.message : 'Failed to grant Google Drive editor access.'
+        );
+      } finally {
+        setIsWritingDrive(false);
+      }
+      return;
+    }
+
+    if (!pendingWrite) return;
     setIsWritingDrive(true);
     setWriteError(null);
     try {
-      const merged = await pushLedgerWithMerge(linkedFileId, token, pendingWrite.mutate);
-      setLedger(merged);
+      const mergedLoaded = await pushWorkspaceWithMerge(linkedFileId, token, pendingWrite.mutate);
+      setWorkspace(mergedLoaded.snapshot);
+      setSchemaWarnings(mergedLoaded.warnings);
       setLastSyncedAt(getLastSyncedAt());
 
-      // Keep activeMember synchronized with latest merged data
       if (activeMember) {
-        const refreshed = merged.members.find((m) => m.id === activeMember.id);
+        const refreshed = mergedLoaded.snapshot.members.find((m) => m.id === activeMember.id);
         if (refreshed) setActiveMember(refreshed);
       }
 
       const callback = pendingWrite.onSuccess;
       setPendingWrite(null);
-      callback?.(merged);
+      callback?.(mergedLoaded.snapshot);
     } catch (err) {
       if (err instanceof DriveApiError && err.status === 401) {
         handleAuthExpired(err.message);
@@ -309,36 +372,52 @@ export default function App() {
     }
   };
 
-  const handleActivateFirstLoginMember = async (member: Member, passwordHash: string) => {
-    const nowIso = new Date().toISOString();
+  const handleActivateFirstLoginMember = async (
+    member: HouseholdMember,
+    passwordHash: string
+  ) => {
     return new Promise<void>((resolve) => {
       handleRequestDriveWrite({
         title: 'Activate Member Account',
-        description: `Save your encrypted password hash and set your invite status to ACTIVE in the shared Google Drive ledger.`,
+        description: `Save your PBKDF2-SHA256 password hash and set your status to ACTIVE in ${DRIVE_WORKSPACE_FILENAME}.`,
         details: [
           `Member: ${member.name} (${member.email})`,
-          'Status change: INVITED -> ACTIVE',
+          `inviteStatus: ${member.inviteStatus} → ACTIVE`,
+          'Password values are redacted in audit logs.',
         ],
         confirmLabel: 'Activate & Save',
         mutate: (remote) => {
+          const nowUtc = nowUtcIso();
           const target = remote.members.find((m) => m.id === member.id) || member;
-          const updatedMember: Member = {
+          const hadPassword = Boolean(target.passwordHash);
+          const updatedMember: HouseholdMember = {
             ...target,
             passwordHash,
-            inviteStatus: 'ACTIVE',
-            updatedAt: nowIso,
+            inviteStatus: INVITE_STATUS_ACTIVE,
+            lastModifiedAt: nowUtc,
           };
           const audit: AuditLogEntry = {
             id: generateId('aud'),
-            timestamp: nowIso,
-            actorEmail: member.email,
+            timestamp: nowUtc,
+            actorId: member.id,
             actorName: member.name,
-            action: 'MEMBER_ACTIVATED',
             entityType: 'MEMBER',
             entityId: member.id,
-            summary: `${member.name} completed first-login password setup and became ACTIVE`,
-            before: { inviteStatus: target.inviteStatus, hasPassword: false },
-            after: { inviteStatus: 'ACTIVE', hasPassword: true },
+            entitySummary: `${member.name} account activation`,
+            action: 'UPDATE',
+            changes: [
+              {
+                field: 'password',
+                oldValue: hadPassword ? 'Set' : 'Not Set',
+                newValue: 'Configured',
+              },
+              {
+                field: 'inviteStatus',
+                oldValue: target.inviteStatus,
+                newValue: INVITE_STATUS_ACTIVE,
+              },
+            ],
+            note: '',
           };
           return {
             ...remote,
@@ -358,7 +437,7 @@ export default function App() {
     });
   };
 
-  const handleMemberAuthenticated = (member: Member, keepLoggedIn: boolean) => {
+  const handleMemberAuthenticated = (member: HouseholdMember, keepLoggedIn: boolean) => {
     if (keepLoggedIn) {
       localStorage.setItem(REMEMBERED_MEMBER_KEY, member.id);
     } else {
@@ -376,13 +455,15 @@ export default function App() {
     setIsSyncing(true);
     setSyncError(null);
     try {
-      const fresh = await pullLedgerFromDrive(linkedFileId, token);
-      setLedger(fresh);
+      const fresh = await pullWorkspaceFromDrive(linkedFileId, token);
+      setWorkspace(fresh.snapshot);
+      setSchemaWarnings(fresh.warnings);
+      if (fresh.warnings.length > 0) setWarningsDismissed(false);
       setLastSyncedAt(getLastSyncedAt());
       setJustSynced(true);
       window.setTimeout(() => setJustSynced(false), 2000);
       if (activeMember) {
-        const refreshed = fresh.members.find((m) => m.id === activeMember.id);
+        const refreshed = fresh.snapshot.members.find((m) => m.id === activeMember.id);
         if (refreshed) setActiveMember(refreshed);
       }
     } catch (err) {
@@ -396,29 +477,36 @@ export default function App() {
     }
   }, [accessToken, linkedFileId, activeMember, handleAuthExpired]);
 
-  // Force a fresh Google Drive read whenever returning to the app from Android or another tab
+  // Force a fresh Google Drive read on tab visibilitychange AND window focus (throttled 3s)
   useEffect(() => {
-    if (!accessToken || !linkedFileId || !ledger || !activeMember) return;
+    if (!accessToken || !linkedFileId || !workspace || !activeMember) return;
 
-    const handleVisibilityRefresh = () => {
-      if (document.visibilityState !== 'visible') return;
-      if (isSyncing || isWritingDrive || pendingWrite || showExpenseForm) return;
+    const triggerFreshPull = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (isSyncing || isWritingDrive || pendingWrite || pendingShareMember || showExpenseForm) {
+        return;
+      }
       const now = Date.now();
-      if (now - lastVisibilitySyncRef.current < 3000) return;
-      lastVisibilitySyncRef.current = now;
+      if (now - lastFocusSyncRef.current < 3000) return;
+      lastFocusSyncRef.current = now;
       handleManualSync();
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityRefresh);
-    return () => document.removeEventListener('visibilitychange', handleVisibilityRefresh);
+    document.addEventListener('visibilitychange', triggerFreshPull);
+    window.addEventListener('focus', triggerFreshPull);
+    return () => {
+      document.removeEventListener('visibilitychange', triggerFreshPull);
+      window.removeEventListener('focus', triggerFreshPull);
+    };
   }, [
     accessToken,
     linkedFileId,
-    ledger,
+    workspace,
     activeMember,
     isSyncing,
     isWritingDrive,
     pendingWrite,
+    pendingShareMember,
     showExpenseForm,
     handleManualSync,
   ]);
@@ -432,7 +520,8 @@ export default function App() {
     clearLinkedFileId();
     localStorage.removeItem(REMEMBERED_MEMBER_KEY);
     setLinkedFileId(null);
-    setLedger(null);
+    setWorkspace(null);
+    setSchemaWarnings([]);
     setActiveMember(null);
     setAutoLinkedFromUrl(false);
   };
@@ -442,24 +531,42 @@ export default function App() {
     localStorage.removeItem(REMEMBERED_MEMBER_KEY);
     setGoogleUser(null);
     setAccessToken(null);
-    setLedger(null);
+    setWorkspace(null);
+    setSchemaWarnings([]);
     setActiveMember(null);
     setPendingWrite(null);
+    setPendingShareMember(null);
   };
 
-  const openAddExpense = (category?: string) => {
-    setEditingExpense(null);
-    setPresetCategory(category);
+  const openAddExpense = (categoryId?: string) => {
+    setEditingTransaction(null);
+    setPresetCategoryId(categoryId);
     setShowExpenseForm(true);
   };
 
-  const openEditExpense = (expense: Expense) => {
-    setEditingExpense(expense);
-    setPresetCategory(undefined);
+  const openEditTransaction = (tx: Transaction) => {
+    setEditingTransaction(tx);
+    setPresetCategoryId(undefined);
     setShowExpenseForm(true);
   };
 
-  // Loading spinner while checking initial auth
+  // Build unified pending object for ConfirmDriveWriteModal (covers both JSON writes & Drive Editor sharing)
+  const modalPending: PendingDriveWrite | null =
+    pendingWrite ||
+    (pendingShareMember
+      ? {
+          title: 'Grant Google Drive Editor Access',
+          description: `Share ${DRIVE_WORKSPACE_FILENAME} directly in Google Drive with ${pendingShareMember.name} (${pendingShareMember.email}) as an Editor (writer) and send Google Drive's notification email.`,
+          details: [
+            `File ID: ${linkedFileId}`,
+            `Recipient: ${pendingShareMember.email}`,
+            'Permission: role = "writer", type = "user"',
+          ],
+          confirmLabel: 'Share Editor Access',
+          mutate: (latest) => latest,
+        }
+      : null);
+
   if (isCheckingAuth) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-[#F7F8FA] dark:bg-[#0B0F14]">
@@ -469,12 +576,12 @@ export default function App() {
   }
 
   // Gate behind Google Drive Auth -> File Linking -> Member Login / First-Login Invite Flow
-  if (!accessToken || !linkedFileId || !ledger || !activeMember) {
+  if (!accessToken || !linkedFileId || !workspace || !activeMember) {
     const stage: 'google_signin' | 'select_file' | 'loading_file' | 'member_login' = !accessToken
       ? 'google_signin'
       : !linkedFileId
       ? 'select_file'
-      : !ledger
+      : !workspace
       ? 'loading_file'
       : 'member_login';
 
@@ -487,7 +594,8 @@ export default function App() {
           accessToken={accessToken}
           linkedFileId={linkedFileId}
           autoLinkedFromUrl={autoLinkedFromUrl}
-          ledger={ledger}
+          workspace={workspace}
+          schemaWarnings={schemaWarnings}
           isSigningIn={isSigningIn}
           isLoadingFile={isLoadingFile}
           notice={authNotice}
@@ -495,18 +603,19 @@ export default function App() {
           onGoogleSignOut={handleSignOut}
           onLinkFileId={handleLinkFileId}
           onRetryLoadFile={handleRetryLoadFile}
-          onCreateEmptyLedger={handleCreateEmptyLedger}
+          onCreateEmptyWorkspace={handleCreateEmptyWorkspace}
           onChangeFile={handleSwitchFile}
           onActivateFirstLoginMember={handleActivateFirstLoginMember}
           onMemberAuthenticated={handleMemberAuthenticated}
         />
         <ConfirmDriveWriteModal
-          pending={pendingWrite}
+          pending={modalPending}
           isSubmitting={isWritingDrive}
           error={writeError}
-          onConfirm={handleConfirmDriveWrite}
+          onConfirm={handleConfirmDriveAction}
           onCancel={() => {
             setPendingWrite(null);
+            setPendingShareMember(null);
             setWriteError(null);
           }}
         />
@@ -516,7 +625,7 @@ export default function App() {
 
   const pageTitle =
     activeTab === 'home'
-      ? ledger.householdName
+      ? 'Household Overview'
       : activeTab === 'expenses'
       ? 'Expenses Ledger'
       : activeTab === 'members'
@@ -527,7 +636,7 @@ export default function App() {
     <div className="min-h-dvh flex flex-col bg-[#F7F8FA] dark:bg-[#0B0F14] text-slate-900 dark:text-slate-100">
       <OfflineBanner />
 
-      {/* Compact Top App Bar (52px tall -> keeps total sticky mobile bars <= 15% height) */}
+      {/* Compact Top App Bar */}
       <header className="sticky top-0 z-30 h-[52px] bg-white/90 dark:bg-[#0B0F14]/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/90">
         <div className="max-w-5xl mx-auto h-full px-4 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -544,53 +653,23 @@ export default function App() {
 
           {/* Desktop Inline Nav Links */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
-            <button
-              type="button"
-              onClick={() => setActiveTab('home')}
-              className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'home'
-                  ? 'text-teal-800 dark:text-teal-400 font-semibold'
-                  : 'hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              Home
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('expenses')}
-              className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'expenses'
-                  ? 'text-teal-800 dark:text-teal-400 font-semibold'
-                  : 'hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              Expenses
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('members')}
-              className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'members'
-                  ? 'text-teal-800 dark:text-teal-400 font-semibold'
-                  : 'hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              Members
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('settings')}
-              className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'settings'
-                  ? 'text-teal-800 dark:text-teal-400 font-semibold'
-                  : 'hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              Settings
-            </button>
+            {(['home', 'expenses', 'members', 'settings'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setActiveTab(tab)}
+                className={`whitespace-nowrap shrink-0 capitalize transition-colors ${
+                  activeTab === tab
+                    ? 'text-teal-800 dark:text-teal-400 font-semibold'
+                    : 'hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
           </nav>
 
-          {/* Primary Top Action: Compact Sync / Refresh button + Add Expense (desktop) */}
+          {/* Header Sync Button + Desktop Add Expense */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -602,7 +681,7 @@ export default function App() {
                   : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               aria-label="Sync with Google Drive now"
-              title="Fetch latest JSON from Google Drive"
+              title="Fetch latest kinledger_workspace.json directly from Google Drive"
             >
               {justSynced && !isSyncing ? (
                 <Check className="w-3.5 h-3.5 shrink-0" />
@@ -627,9 +706,9 @@ export default function App() {
         </div>
       </header>
 
-      {/* Inline Sync Error Banner (visible across all tabs if a manual/background refresh fails) */}
+      {/* Loud Sync Error Banner */}
       {syncError && (
-        <div className="bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 px-4 py-2">
+        <div className="bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 px-4 py-2.5">
           <div className="max-w-5xl mx-auto flex items-start justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
             <span className="font-numeric break-words">{syncError}</span>
             <button
@@ -644,11 +723,65 @@ export default function App() {
         </div>
       )}
 
+      {/* Loud Schema Validation Warning Banner (never silent fallbacks) */}
+      {schemaWarnings.length > 0 && !warningsDismissed && (
+        <div className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800 px-4 py-2.5">
+          <div className="max-w-5xl mx-auto flex items-start justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+            <div className="space-y-1 min-w-0">
+              <div className="font-semibold inline-flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Schema validation notice ({schemaWarnings.length}{' '}
+                  {schemaWarnings.length === 1 ? 'issue' : 'issues'} detected in Drive JSON)
+                </span>
+              </div>
+              <ul className="list-disc pl-4 space-y-0.5 text-[11px] font-numeric">
+                {schemaWarnings.slice(0, 5).map((w, i) => (
+                  <li key={i} className="break-words">
+                    {w}
+                  </li>
+                ))}
+                {schemaWarnings.length > 5 && (
+                  <li>+{schemaWarnings.length - 5} more warning(s)</li>
+                )}
+              </ul>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWarningsDismissed(true)}
+              className="p-1 -mr-1 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/60 shrink-0"
+              aria-label="Dismiss schema warnings"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Success Toast */}
+      {toastMessage && (
+        <div className="bg-emerald-50 dark:bg-emerald-950/60 border-b border-emerald-200 dark:border-emerald-900 px-4 py-2">
+          <div className="max-w-5xl mx-auto flex items-center justify-between gap-3 text-xs text-emerald-900 dark:text-emerald-200">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              {toastMessage}
+            </span>
+            <button
+              type="button"
+              onClick={() => setToastMessage(null)}
+              className="p-1 -mr-1 rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Scrollable Content */}
       <main className="flex-1 w-full max-w-5xl mx-auto px-4 pt-5 pb-24 md:pb-10">
         {activeTab === 'home' && (
           <HomeDashboard
-            ledger={ledger}
+            workspace={workspace}
             activeMember={activeMember}
             selectedMonth={selectedMonth}
             onSelectMonth={setSelectedMonth}
@@ -660,41 +793,43 @@ export default function App() {
 
         {activeTab === 'expenses' && (
           <ExpensesLedger
-            ledger={ledger}
+            workspace={workspace}
             activeMember={activeMember}
             selectedMonth={selectedMonth}
             onSelectMonth={setSelectedMonth}
             onRequestDriveWrite={handleRequestDriveWrite}
             onAddExpense={() => openAddExpense()}
-            onEditExpense={openEditExpense}
+            onEditTransaction={openEditTransaction}
           />
         )}
 
         {activeTab === 'members' && (
           <MembersScreen
-            ledger={ledger}
+            workspace={workspace}
             activeMember={activeMember}
             linkedFileId={linkedFileId}
             selectedMonth={selectedMonth}
             onSelectMonth={setSelectedMonth}
             onRequestDriveWrite={handleRequestDriveWrite}
+            onRequestGrantDriveAccess={handleRequestGrantDriveAccess}
           />
         )}
 
         {activeTab === 'settings' && (
           <SettingsScreen
-            ledger={ledger}
+            workspace={workspace}
             activeMember={activeMember}
             linkedFileId={linkedFileId}
             lastSyncedAt={lastSyncedAt}
             isSyncing={isSyncing}
             syncError={syncError}
             theme={theme}
-            onToggleTheme={setTheme}
+            onToggleTheme={handleToggleTheme}
             onSyncNow={handleManualSync}
             onSwitchMember={handleSwitchMember}
             onSwitchFile={handleSwitchFile}
             onSignOut={handleSignOut}
+            onRequestDriveWrite={handleRequestDriveWrite}
           />
         )}
       </main>
@@ -771,29 +906,30 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Add / Edit Expense Modal */}
+      {/* Add / Edit Transaction Modal */}
       <ExpenseFormModal
         isOpen={showExpenseForm}
-        ledger={ledger}
+        workspace={workspace}
         activeMember={activeMember}
-        editingExpense={editingExpense}
-        presetCategory={presetCategory}
+        editingTransaction={editingTransaction}
+        presetCategoryId={presetCategoryId}
         onClose={() => {
           setShowExpenseForm(false);
-          setEditingExpense(null);
-          setPresetCategory(undefined);
+          setEditingTransaction(null);
+          setPresetCategoryId(undefined);
         }}
         onRequestDriveWrite={handleRequestDriveWrite}
       />
 
-      {/* Explicit Google Drive Write Confirmation Modal */}
+      {/* Explicit Google Drive Write & Permission Confirmation Modal */}
       <ConfirmDriveWriteModal
-        pending={pendingWrite}
+        pending={modalPending}
         isSubmitting={isWritingDrive}
         error={writeError}
-        onConfirm={handleConfirmDriveWrite}
+        onConfirm={handleConfirmDriveAction}
         onCancel={() => {
           setPendingWrite(null);
+          setPendingShareMember(null);
           setWriteError(null);
         }}
       />

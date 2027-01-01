@@ -1,4 +1,4 @@
-import { KinLedgerData, Member } from '../types/kinledger';
+import { HouseholdMember, WorkspaceSnapshot } from '../types/kinledger';
 
 export const LIVE_PWA_BASE_URL = 'https://jaimintheexplorer.github.io/kinledger-pwa/';
 
@@ -7,24 +7,21 @@ export function buildInviteUrl(fileId: string): string {
   return `${LIVE_PWA_BASE_URL}#fileId=${encodeURIComponent(cleanId)}`;
 }
 
-export function buildInviteEmailSubject(householdName: string): string {
-  const name = householdName.trim() || 'KinLedger Household';
-  return `You're invited to join ${name} on KinLedger`;
+export function buildInviteEmailSubject(): string {
+  return `You're invited to join KinLedger`;
 }
 
 export function buildInviteEmailBody(params: {
   memberName: string;
-  householdName: string;
   fileId: string;
   inviterName?: string;
 }): string {
-  const { memberName, householdName, fileId, inviterName } = params;
+  const { memberName, fileId, inviterName } = params;
   const inviteUrl = buildInviteUrl(fileId);
-  const cleanHousehold = householdName.trim() || 'KinLedger Household';
   const greeting = memberName.trim() ? `Hi ${memberName.trim()},` : 'Hi,';
   const senderLine = inviterName?.trim()
-    ? `${inviterName.trim()} invited you to join "${cleanHousehold}" on KinLedger.`
-    : `You have been invited to join "${cleanHousehold}" on KinLedger.`;
+    ? `${inviterName.trim()} invited you to join their shared household ledger on KinLedger.`
+    : `You have been invited to join a shared household ledger on KinLedger.`;
 
   return [
     greeting,
@@ -45,39 +42,24 @@ export function buildInviteEmailBody(params: {
 export function buildInviteMailtoUrl(params: {
   email: string;
   memberName: string;
-  householdName: string;
   fileId: string;
   inviterName?: string;
 }): string {
   const cleanEmail = params.email.trim();
-  const subject = encodeURIComponent(buildInviteEmailSubject(params.householdName));
+  const subject = encodeURIComponent(buildInviteEmailSubject());
   const body = encodeURIComponent(buildInviteEmailBody(params));
   return `mailto:${encodeURIComponent(cleanEmail)}?subject=${subject}&body=${body}`;
 }
 
 /**
  * Platform-agnostic Admin check.
- * Never hardcodes Admin to Android: whichever user created the ledger (iPhone PWA or Android)
- * or holds the ADMIN role can manage household members, send invites, and share the Drive File ID.
+ * Uses Schema v6 `member.isAdmin === true`. Never hardcodes Admin to Android:
+ * whichever user created the workspace (iPhone PWA or Android) has `isAdmin: true`.
  */
-export function isMemberAdmin(ledger: KinLedgerData, member: Member): boolean {
-  if (member.role === 'ADMIN' || member.isAdmin === true) {
-    return true;
-  }
-
-  // Fallback for legacy ledgers without explicit role fields: recognize ownerEmail or founding member
-  const hasExplicitAdmin = ledger.members.some(
-    (m) => m.inviteStatus !== 'DISABLED' && (m.role === 'ADMIN' || m.isAdmin === true)
-  );
-  if (hasExplicitAdmin) {
-    return false;
-  }
-
-  const ownerEmail = typeof ledger.ownerEmail === 'string' ? ledger.ownerEmail.trim().toLowerCase() : '';
-  if (ownerEmail && member.email && member.email.trim().toLowerCase() === ownerEmail) {
-    return true;
-  }
-
-  const firstActive = ledger.members.find((m) => m.inviteStatus !== 'DISABLED');
+export function isMemberAdmin(snapshot: WorkspaceSnapshot, member: HouseholdMember): boolean {
+  if (member.isAdmin === true) return true;
+  const hasExplicitAdmin = snapshot.members.some((m) => m.isActive && m.isAdmin === true);
+  if (hasExplicitAdmin) return false;
+  const firstActive = snapshot.members.find((m) => m.isActive);
   return firstActive?.id === member.id;
 }

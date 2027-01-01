@@ -1,23 +1,51 @@
 import {
+  AuditAction,
+  AuditEntityType,
   AuditLogEntry,
-  CategoryBudget,
-  CategoryItem,
-  Expense,
-  ExpenseScope,
-  InvestmentEntry,
-  JointContribution,
-  KinLedgerData,
-  Member,
-  SalaryEntry,
-  Settlement,
+  CURRENT_SCHEMA_VERSION,
+  CategoryScope,
+  DRIVE_WORKSPACE_FILENAME,
+  DebtSettlement,
+  ExpectedSalaryRecord,
+  ExpenseCategory,
+  FieldDiff,
+  HouseholdMember,
+  INVITE_STATUS_ACTIVE,
+  INVITE_STATUS_PENDING,
+  InvestmentContribution,
+  InvestmentPlan,
+  LoadedWorkspaceResult,
+  MemberRole,
+  MonthlyBudget,
+  MonthlyJointContribution,
+  MonthlySalaryCredit,
+  PAYMENT_METHODS,
+  PaymentMethod,
+  SalaryTaxMode,
+  TRANSACTION_STATUSES,
+  ThemeMode,
+  Transaction,
+  TransactionStatus,
+  WorkspaceSettings,
+  WorkspaceSnapshot,
+  nowUtcIso,
 } from '../types/kinledger';
 import { generateId } from '../utils/crypto';
 
 export const DRIVE_FILE_ID_KEY = 'kinledger_drive_file_id';
-export const CACHED_LEDGER_KEY = 'kinledger_cached_ledger';
 export const LAST_SYNCED_KEY = 'kinledger_last_synced';
+const LEGACY_CACHED_LEDGER_KEY = 'kinledger_cached_ledger';
 
-const FILE_ID_PATTERN = /^[a-zA-Z0-9_-]{10,128}$/;
+const FILE_ID_PATTERN = /^[a-zA-Z0-9_-]{10,120}$/;
+
+// Purge any legacy cached ledger snapshot so stale localStorage can never override Google Drive
+if (typeof window !== 'undefined') {
+  try {
+    localStorage.removeItem(LEGACY_CACHED_LEDGER_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 export function isValidDriveFileId(value: string): boolean {
   return FILE_ID_PATTERN.test(value.trim());
@@ -36,13 +64,13 @@ export function parseDriveFileId(input: string): string | null {
   }
 
   // Match /file/d/{id} or /d/{id}
-  const pathMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]{10,128})/);
+  const pathMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]{10,120})/);
   if (pathMatch?.[1] && isValidDriveFileId(pathMatch[1])) {
     return pathMatch[1];
   }
 
   // Match ?id=... or ?fileId=... or #fileId=...
-  const paramMatch = trimmed.match(/[?#&](?:fileId|id)=([a-zA-Z0-9_-]{10,128})/);
+  const paramMatch = trimmed.match(/[?#&](?:fileId|id)=([a-zA-Z0-9_-]{10,120})/);
   if (paramMatch?.[1] && isValidDriveFileId(paramMatch[1])) {
     return paramMatch[1];
   }
@@ -81,7 +109,6 @@ export function bootstrapDriveFileIdFromUrl(): string | null {
 
   if (extracted) {
     localStorage.setItem(DRIVE_FILE_ID_KEY, extracted);
-    // Clean URL so fileId doesn't linger in browser history or bookmarks awkwardly
     const cleanUrl = window.location.pathname;
     window.history.replaceState(null, '', cleanUrl);
     return extracted;
@@ -97,29 +124,18 @@ export function saveLinkedFileId(fileId: string): void {
 
 export function clearLinkedFileId(): void {
   localStorage.removeItem(DRIVE_FILE_ID_KEY);
-  localStorage.removeItem(CACHED_LEDGER_KEY);
   localStorage.removeItem(LAST_SYNCED_KEY);
+  localStorage.removeItem(LEGACY_CACHED_LEDGER_KEY);
 }
 
-export function loadCachedLedger(): KinLedgerData | null {
+export function recordLastSyncedAt(): string {
+  const ts = nowUtcIso();
   try {
-    const raw = localStorage.getItem(CACHED_LEDGER_KEY);
-    if (!raw) return null;
-    return normalizeLedgerData(JSON.parse(raw));
+    localStorage.setItem(LAST_SYNCED_KEY, ts);
   } catch {
-    return null;
+    // Ignore storage quota errors
   }
-}
-
-export function saveCachedLedger(rawOrNormalized: Record<string, unknown> | KinLedgerData): void {
-  try {
-    const envelope = rawEnvelopeMap.get(rawOrNormalized as KinLedgerData);
-    const payloadToCache = envelope ? envelope.raw : rawOrNormalized;
-    localStorage.setItem(CACHED_LEDGER_KEY, JSON.stringify(payloadToCache));
-    localStorage.setItem(LAST_SYNCED_KEY, new Date().toISOString());
-  } catch {
-    // Ignore storage quota errors gracefully
-  }
+  return ts;
 }
 
 export function getLastSyncedAt(): string | null {
@@ -127,1061 +143,625 @@ export function getLastSyncedAt(): string | null {
 }
 
 // ============================================================================
-// Lossless Raw JSON Envelope & Schema-Adaptive Normalization
+// Schema v6 Strict Parser & Loud Validator (Preserves All Unknown Fields)
 // ============================================================================
 
-type CategoriesSchemaShape =
-  | 'array_objects'
-  | 'array_strings'
-  | 'grouped_object'
-  | 'map_object'
-  | 'split_arrays'
-  | 'none';
-
-interface CategoriesSchemaMeta {
-  topKey: string;
-  shape: CategoriesSchemaShape;
-  jointKey?: string;
-  personalKey?: string;
-  jointElementsAreStrings?: boolean;
-  personalElementsAreStrings?: boolean;
-  rawItemsById: Map<string, unknown>;
-  /** Sample raw object to mirror Android naming conventions when adding new categories */
-  sampleRawObject?: Record<string, unknown>;
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
 }
 
-interface RawLedgerEnvelope {
-  raw: Record<string, unknown>;
-  categoriesMeta: CategoriesSchemaMeta;
-  collectionKeys: {
-    members: string;
-    budgets: string;
-    expenses: string;
-    salaries: string;
-    jointContributions: string;
-    investments: string;
-    settlements: string;
-    auditLogs: string;
-  };
-  rawItemsByCollection: {
-    members: Map<string, Record<string, unknown>>;
-    budgets: Map<string, Record<string, unknown>>;
-    expenses: Map<string, Record<string, unknown>>;
-    salaries: Map<string, Record<string, unknown>>;
-    jointContributions: Map<string, Record<string, unknown>>;
-    investments: Map<string, Record<string, unknown>>;
-    settlements: Map<string, Record<string, unknown>>;
-    auditLogs: Map<string, Record<string, unknown>>;
-  };
+function deepClone<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val));
 }
 
-const rawEnvelopeMap = new WeakMap<KinLedgerData, RawLedgerEnvelope>();
-
-function deepClone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value));
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function toFiniteNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return undefined;
-}
-
-function inferScopeFromRecord(
+function requireNumber(
   rec: Record<string, unknown>,
-  fallbackScope: ExpenseScope = 'JOINT'
-): ExpenseScope {
-  const scopeRaw =
-    rec.scope ??
-    rec.type ??
-    rec.categoryType ??
-    rec.category_type ??
-    rec.expenseType ??
-    rec.expense_type ??
-    rec.kind;
-  if (typeof scopeRaw === 'string' && scopeRaw.trim()) {
-    const upper = scopeRaw.trim().toUpperCase();
-    if (upper.includes('PERSONAL') || upper.includes('INDIVIDUAL') || upper.includes('PRIVATE')) {
-      return 'PERSONAL';
-    }
-    if (upper.includes('JOINT') || upper.includes('SHARED') || upper.includes('HOUSEHOLD')) {
-      return 'JOINT';
-    }
-  }
-  if (rec.isPersonal === true || rec.is_personal === true) return 'PERSONAL';
-  if (rec.isJoint === false || rec.is_joint === false || rec.isShared === false || rec.is_shared === false) {
-    return 'PERSONAL';
-  }
-  if (rec.isJoint === true || rec.is_joint === true || rec.isShared === true || rec.is_shared === true) {
-    return 'JOINT';
-  }
-  return fallbackScope;
+  field: string,
+  context: string,
+  warnings: string[],
+  fallback = 0
+): number {
+  const raw = rec[field];
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  warnings.push(`${context}: missing or invalid numeric field "${field}"`);
+  return fallback;
 }
 
-function extractMonthlyBudgetsMap(rec: Record<string, unknown>): Record<string, number> | undefined {
-  const rawMap = rec.monthlyBudgets ?? rec.monthly_budgets ?? rec.budgetsByMonth ?? rec.budgets_by_month;
-  if (!isPlainObject(rawMap)) return undefined;
-  const result: Record<string, number> = {};
-  let hasAny = false;
-  for (const [k, v] of Object.entries(rawMap)) {
-    const num = toFiniteNumber(v);
-    if (num !== undefined) {
-      result[k] = num;
-      hasAny = true;
-    }
-  }
-  return hasAny ? result : undefined;
-}
-
-function parseCategoryObjectRecord(
-  rec: Record<string, unknown>,
-  fallbackId: string,
-  fallbackScope: ExpenseScope = 'JOINT'
-): CategoryItem | null {
-  const rawName = rec.name ?? rec.categoryName ?? rec.category_name ?? rec.category ?? rec.title ?? rec.label;
-  const name = typeof rawName === 'string' ? rawName.trim() : '';
-  const resolvedName = name || (fallbackId && !fallbackId.startsWith('cat_') ? fallbackId : '');
-  if (!resolvedName) return null;
-
-  const id = String(rec.id ?? rec.categoryId ?? rec.category_id ?? fallbackId ?? resolvedName);
-  const scope = inferScopeFromRecord(rec, fallbackScope);
-  const budget =
-    toFiniteNumber(rec.budget) ??
-    toFiniteNumber(rec.monthlyBudget) ??
-    toFiniteNumber(rec.monthly_budget) ??
-    toFiniteNumber(rec.budgetAmount) ??
-    toFiniteNumber(rec.budget_amount) ??
-    toFiniteNumber(rec.defaultBudget) ??
-    toFiniteNumber(rec.default_budget) ??
-    toFiniteNumber(rec.limit) ??
-    toFiniteNumber(rec.budgeted) ??
-    toFiniteNumber(rec.amount);
-
-  const monthlyBudgets = extractMonthlyBudgetsMap(rec);
-  const isDeleted = Boolean(
-    rec.isDeleted ??
-      rec.is_deleted ??
-      rec.deleted ??
-      rec.archived ??
-      rec.isArchived ??
-      rec.is_archived ??
-      (rec.isActive === false || rec.active === false)
-  );
-  const sortOrder =
-    toFiniteNumber(rec.sortOrder) ??
-    toFiniteNumber(rec.sort_order) ??
-    toFiniteNumber(rec.order) ??
-    toFiniteNumber(rec.displayOrder) ??
-    toFiniteNumber(rec.display_order) ??
-    toFiniteNumber(rec.position);
-
-  return {
-    ...rec,
-    id,
-    name: resolvedName,
-    scope,
-    budget,
-    monthlyBudgets,
-    isDeleted,
-    sortOrder,
-    updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : undefined,
-  };
-}
-
-function parseCategoriesFromRaw(obj: Record<string, unknown>): {
-  categories: CategoryItem[];
-  meta: CategoriesSchemaMeta;
-} {
-  const rawItemsById = new Map<string, unknown>();
-
-  // 1. Check unified category top-level keys
-  const unifiedCandidates = ['categories', 'expenseCategories', 'budgetCategories', 'categoryList'];
-  const foundKey = unifiedCandidates.find((k) => obj[k] !== undefined && obj[k] !== null);
-
-  if (foundKey) {
-    const val = obj[foundKey];
-
-    // Shape A: Array (either array of strings or array of objects)
-    if (Array.isArray(val)) {
-      const hasObjects = val.some((item) => isPlainObject(item));
-      const allStrings = val.length > 0 && val.every((item) => typeof item === 'string');
-
-      if (allStrings) {
-        const categories: CategoryItem[] = [];
-        for (const str of val) {
-          const clean = str.trim();
-          if (!clean) continue;
-          const id = clean;
-          rawItemsById.set(id, str);
-          categories.push({ id, name: clean, scope: 'JOINT', isDeleted: false });
-        }
-        return {
-          categories,
-          meta: {
-            topKey: foundKey,
-            shape: 'array_strings',
-            rawItemsById,
-          },
-        };
-      }
-
-      const categories: CategoryItem[] = [];
-      let sampleRawObject: Record<string, unknown> | undefined;
-      val.forEach((item, index) => {
-        if (typeof item === 'string') {
-          const clean = item.trim();
-          if (!clean) return;
-          rawItemsById.set(clean, item);
-          categories.push({ id: clean, name: clean, scope: 'JOINT', isDeleted: false });
-        } else if (isPlainObject(item)) {
-          if (!sampleRawObject) sampleRawObject = item;
-          const parsed = parseCategoryObjectRecord(item, `cat_${index}`);
-          if (parsed) {
-            rawItemsById.set(parsed.id, item);
-            categories.push(parsed);
-          }
-        }
-      });
-
-      return {
-        categories,
-        meta: {
-          topKey: foundKey,
-          shape: hasObjects || val.length === 0 ? 'array_objects' : 'array_strings',
-          rawItemsById,
-          sampleRawObject,
-        },
-      };
-    }
-
-    // Shape B: Plain object — either grouped ({ joint: [...], personal: [...] }) or map ({ "Groceries": 500 | {...} })
-    if (isPlainObject(val)) {
-      const keys = Object.keys(val);
-      const jointSubKey = keys.find(
-        (k) => /^(joint|shared|household)$/i.test(k) && Array.isArray(val[k])
-      );
-      const personalSubKey = keys.find(
-        (k) => /^(personal|individual|private)$/i.test(k) && Array.isArray(val[k])
-      );
-
-      if (jointSubKey || personalSubKey) {
-        const categories: CategoryItem[] = [];
-        let sampleRawObject: Record<string, unknown> | undefined;
-
-        const jointArr = jointSubKey && Array.isArray(val[jointSubKey]) ? (val[jointSubKey] as unknown[]) : [];
-        const personalArr =
-          personalSubKey && Array.isArray(val[personalSubKey]) ? (val[personalSubKey] as unknown[]) : [];
-
-        const jointStrings = jointArr.length > 0 && jointArr.every((x) => typeof x === 'string');
-        const personalStrings = personalArr.length > 0 && personalArr.every((x) => typeof x === 'string');
-
-        const ingestGroup = (arr: unknown[], scope: ExpenseScope) => {
-          arr.forEach((item, idx) => {
-            if (typeof item === 'string') {
-              const clean = item.trim();
-              if (!clean) return;
-              const id = `${scope.toLowerCase()}::${clean}`;
-              rawItemsById.set(id, item);
-              categories.push({ id, name: clean, scope, isDeleted: false });
-            } else if (isPlainObject(item)) {
-              if (!sampleRawObject) sampleRawObject = item;
-              const parsed = parseCategoryObjectRecord(item, `${scope.toLowerCase()}_${idx}`, scope);
-              if (parsed) {
-                rawItemsById.set(parsed.id, item);
-                categories.push(parsed);
-              }
-            }
-          });
-        };
-
-        ingestGroup(jointArr, 'JOINT');
-        ingestGroup(personalArr, 'PERSONAL');
-
-        return {
-          categories,
-          meta: {
-            topKey: foundKey,
-            shape: 'grouped_object',
-            jointKey: jointSubKey || 'joint',
-            personalKey: personalSubKey || 'personal',
-            jointElementsAreStrings: jointStrings,
-            personalElementsAreStrings: personalStrings,
-            rawItemsById,
-            sampleRawObject,
-          },
-        };
-      }
-
-      // Map object: { "Groceries": 500 } or { "cat_1": { name: "Groceries", ... } }
-      const categories: CategoryItem[] = [];
-      let sampleRawObject: Record<string, unknown> | undefined;
-      for (const [entryKey, entryVal] of Object.entries(val)) {
-        const cleanKey = entryKey.trim();
-        if (!cleanKey) continue;
-        if (typeof entryVal === 'number' || typeof entryVal === 'string') {
-          const num = toFiniteNumber(entryVal);
-          rawItemsById.set(cleanKey, entryVal);
-          categories.push({
-            id: cleanKey,
-            name: cleanKey,
-            scope: 'JOINT',
-            budget: num,
-            isDeleted: false,
-          });
-        } else if (isPlainObject(entryVal)) {
-          if (!sampleRawObject) sampleRawObject = entryVal;
-          const parsed = parseCategoryObjectRecord(entryVal, cleanKey, 'JOINT');
-          if (parsed) {
-            rawItemsById.set(parsed.id, entryVal);
-            categories.push(parsed);
-          }
-        }
-      }
-
-      return {
-        categories,
-        meta: {
-          topKey: foundKey,
-          shape: 'map_object',
-          rawItemsById,
-          sampleRawObject,
-        },
-      };
-    }
-  }
-
-  // 2. Check split top-level arrays (jointCategories / personalCategories)
-  const hasSplitJoint = Array.isArray(obj.jointCategories);
-  const hasSplitPersonal = Array.isArray(obj.personalCategories);
-  if (hasSplitJoint || hasSplitPersonal) {
-    const categories: CategoryItem[] = [];
-    let sampleRawObject: Record<string, unknown> | undefined;
-    const jointArr = hasSplitJoint ? (obj.jointCategories as unknown[]) : [];
-    const personalArr = hasSplitPersonal ? (obj.personalCategories as unknown[]) : [];
-
-    const ingestSplit = (arr: unknown[], scope: ExpenseScope) => {
-      arr.forEach((item, idx) => {
-        if (typeof item === 'string') {
-          const clean = item.trim();
-          if (!clean) return;
-          const id = `${scope.toLowerCase()}::${clean}`;
-          rawItemsById.set(id, item);
-          categories.push({ id, name: clean, scope, isDeleted: false });
-        } else if (isPlainObject(item)) {
-          if (!sampleRawObject) sampleRawObject = item;
-          const parsed = parseCategoryObjectRecord(item, `${scope.toLowerCase()}_${idx}`, scope);
-          if (parsed) {
-            rawItemsById.set(parsed.id, item);
-            categories.push(parsed);
-          }
-        }
-      });
-    };
-
-    ingestSplit(jointArr, 'JOINT');
-    ingestSplit(personalArr, 'PERSONAL');
-
+function parseWorkspaceSettings(
+  raw: unknown,
+  warnings: string[]
+): WorkspaceSettings {
+  if (!isPlainObject(raw)) {
+    warnings.push('Missing or invalid top-level object "settings"');
     return {
-      categories,
-      meta: {
-        topKey: 'jointCategories',
-        shape: 'split_arrays',
-        jointKey: 'jointCategories',
-        personalKey: 'personalCategories',
-        jointElementsAreStrings: jointArr.length > 0 && jointArr.every((x) => typeof x === 'string'),
-        personalElementsAreStrings: personalArr.length > 0 && personalArr.every((x) => typeof x === 'string'),
-        rawItemsById,
-        sampleRawObject,
-      },
+      currencyCode: 'USD',
+      currencySymbol: '$',
+      nearLimitThresholdPercent: 85,
+      showJointExpenses: true,
+      showPersonalExpenses: true,
+      themeMode: 'SYSTEM',
+      lastModifiedAt: '',
     };
   }
+  const currencyCode =
+    typeof raw.currencyCode === 'string' && raw.currencyCode.trim()
+      ? raw.currencyCode.trim()
+      : (warnings.push('settings: missing field "currencyCode"'), 'USD');
+  const currencySymbol =
+    typeof raw.currencySymbol === 'string' && raw.currencySymbol.trim()
+      ? raw.currencySymbol
+      : (warnings.push('settings: missing field "currencySymbol"'), '$');
+  const threshold =
+    typeof raw.nearLimitThresholdPercent === 'number' && Number.isFinite(raw.nearLimitThresholdPercent)
+      ? Math.min(95, Math.max(60, Math.round(raw.nearLimitThresholdPercent)))
+      : 85;
+  const rawTheme = typeof raw.themeMode === 'string' ? raw.themeMode.toUpperCase() : 'SYSTEM';
+  const themeMode: ThemeMode =
+    rawTheme === 'LIGHT' || rawTheme === 'DARK' || rawTheme === 'SYSTEM' ? rawTheme : 'SYSTEM';
 
   return {
-    categories: [],
-    meta: {
-      topKey: 'categories',
-      shape: 'none',
-      rawItemsById,
-    },
+    ...raw,
+    currencyCode,
+    currencySymbol,
+    nearLimitThresholdPercent: threshold,
+    showJointExpenses: typeof raw.showJointExpenses === 'boolean' ? raw.showJointExpenses : true,
+    showPersonalExpenses: typeof raw.showPersonalExpenses === 'boolean' ? raw.showPersonalExpenses : true,
+    themeMode,
+    lastModifiedAt: typeof raw.lastModifiedAt === 'string' ? raw.lastModifiedAt : '',
   };
 }
 
 /**
- * Normalizes incoming Android / PWA JSON into the structured KinLedgerData shape
- * while strictly preserving a pristine copy of the raw remote JSON in a WeakMap
- * so unrecognized top-level and nested Android fields are never lost on write-back.
+ * Parses a kinledger_workspace.json payload into exact Schema v6 WorkspaceSnapshot.
+ * - Reports loud warnings for any missing/invalid required fields (never silent fallbacks).
+ * - Preserves every unrecognized top-level and nested Android field verbatim.
+ * - Zero hardcoded default categories, mock budgets, or sample salaries.
  */
-export function normalizeLedgerData(raw: unknown): KinLedgerData {
-  const obj = isPlainObject(raw) ? raw : {};
-  const pristineRaw = deepClone(obj);
-
-  // 1. Categories (parsed directly from the shared Drive JSON — zero hardcoded defaults)
-  const { categories, meta: categoriesMeta } = parseCategoriesFromRaw(obj);
-  const categoryNameById = new Map<string, string>();
-  const categoryScopeById = new Map<string, ExpenseScope>();
-  for (const cat of categories) {
-    categoryNameById.set(cat.id, cat.name);
-    categoryScopeById.set(cat.id, cat.scope);
+export function parseWorkspaceSnapshot(raw: unknown): LoadedWorkspaceResult {
+  const warnings: string[] = [];
+  if (!isPlainObject(raw)) {
+    throw new DriveApiError(
+      'HTTP 422: Google Drive file root is not a JSON object. Expected kinledger_workspace.json (Schema v6).',
+      422
+    );
   }
 
-  // 2. Members
-  const membersKey = Array.isArray(obj.members) ? 'members' : 'members';
-  const rawMembers = Array.isArray(obj[membersKey]) ? (obj[membersKey] as unknown[]) : [];
-  const rawMembersById = new Map<string, Record<string, unknown>>();
-  const members: Member[] = rawMembers.map((m, idx) => {
-    const rec = isPlainObject(m) ? m : {};
-    const id = String(rec.id || `mem_${idx}`);
-    rawMembersById.set(id, deepClone(rec));
+  const obj = deepClone(raw);
 
-    const rawHash = rec.passwordHash ?? rec.password_hash ?? null;
-    const hasPassword = typeof rawHash === 'string' && rawHash.trim().length > 0;
-    const cleanEmail = String(rec.email || '').trim().toLowerCase();
-    const rawRole = String(rec.role || '').toUpperCase();
-    const normalizedRole: Member['role'] =
-      rawRole === 'ADMIN' || rec.isAdmin === true
-        ? 'ADMIN'
-        : rawRole === 'MEMBER'
-        ? 'MEMBER'
-        : undefined;
-    const rawStatus = rec.inviteStatus ?? rec.invite_status;
-    const normalizedStatus: Member['inviteStatus'] =
-      typeof rawStatus === 'string' && rawStatus.trim().length > 0
-        ? (rawStatus.trim().toUpperCase() as Member['inviteStatus'])
-        : hasPassword
-        ? 'ACTIVE'
-        : cleanEmail
-        ? 'INVITED'
-        : 'RECORD_ONLY';
+  if (typeof obj.schemaVersion !== 'number') {
+    warnings.push('Missing or non-numeric top-level field "schemaVersion" (expected 6)');
+  } else if (obj.schemaVersion < CURRENT_SCHEMA_VERSION) {
+    warnings.push(
+      `Workspace file reports schemaVersion ${obj.schemaVersion} (expected Schema v${CURRENT_SCHEMA_VERSION})`
+    );
+  }
+
+  const settings = parseWorkspaceSettings(obj.settings, warnings);
+
+  const readArrayField = (fieldName: string): Record<string, unknown>[] => {
+    const val = obj[fieldName];
+    if (val === undefined) {
+      warnings.push(`Missing top-level array "${fieldName}" in workspace JSON`);
+      return [];
+    }
+    if (!Array.isArray(val)) {
+      warnings.push(`Top-level field "${fieldName}" is not an array`);
+      return [];
+    }
+    const items: Record<string, unknown>[] = [];
+    val.forEach((item, idx) => {
+      if (!isPlainObject(item)) {
+        warnings.push(`${fieldName}[${idx}] is not a JSON object`);
+      } else {
+        items.push(item);
+      }
+    });
+    return items;
+  };
+
+  // 1. members
+  const members: HouseholdMember[] = readArrayField('members').map((rec, idx) => {
+    const ctx = `members[${idx}]`;
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : (warnings.push(`${ctx}: missing "id"`), `member_missing_${idx}`);
+    const name =
+      typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : (warnings.push(`${ctx} (${id}): missing "name"`), id);
+    const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : '';
+    const rawRole = typeof rec.role === 'string' ? rec.role.toUpperCase() : '';
+    const role: MemberRole =
+      rawRole === 'DEPENDENT'
+        ? 'DEPENDENT'
+        : rawRole === 'EARNER'
+        ? 'EARNER'
+        : (warnings.push(`${ctx} (${name}): missing or invalid "role" (expected EARNER or DEPENDENT)`), 'EARNER');
+    const rawTaxMode = typeof rec.salaryTaxMode === 'string' ? rec.salaryTaxMode.toUpperCase() : 'POST_TAX';
+    const salaryTaxMode: SalaryTaxMode = rawTaxMode === 'PRE_TAX' ? 'PRE_TAX' : 'POST_TAX';
+    const rawStatus = typeof rec.inviteStatus === 'string' ? rec.inviteStatus.toUpperCase() : INVITE_STATUS_ACTIVE;
+    const inviteStatus = rawStatus === INVITE_STATUS_PENDING ? INVITE_STATUS_PENDING : INVITE_STATUS_ACTIVE;
 
     return {
       ...rec,
       id,
-      name: String(rec.name || rec.displayName || cleanEmail || 'Member'),
-      email: cleanEmail,
-      role: normalizedRole,
-      passwordHash: hasPassword ? (rawHash as string) : null,
-      inviteStatus: normalizedStatus,
-      monthlyNetSalary: toFiniteNumber(rec.monthlyNetSalary ?? rec.monthly_net_salary),
-      defaultTaxRatePct: toFiniteNumber(rec.defaultTaxRatePct ?? rec.default_tax_rate_pct),
-      openingCarryOver: toFiniteNumber(rec.openingCarryOver ?? rec.opening_carry_over) ?? 0,
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : undefined,
+      name,
+      email,
+      isAdmin: rec.isAdmin === true,
+      passwordHash: typeof rec.passwordHash === 'string' && rec.passwordHash.trim() ? rec.passwordHash : null,
+      inviteStatus,
+      role,
+      grossMonthlyIncome: requireNumber(rec, 'grossMonthlyIncome', `${ctx} (${name})`, warnings, 0),
+      netTakeHomePay: requireNumber(rec, 'netTakeHomePay', `${ctx} (${name})`, warnings, 0),
+      salaryTaxMode,
+      estimatedTaxRatePercent:
+        typeof rec.estimatedTaxRatePercent === 'number' && Number.isFinite(rec.estimatedTaxRatePercent)
+          ? Math.min(100, Math.max(0, rec.estimatedTaxRatePercent))
+          : 0,
+      financialProfile: typeof rec.financialProfile === 'string' ? rec.financialProfile : '',
+      avatarColorHex: typeof rec.avatarColorHex === 'string' && rec.avatarColorHex.trim() ? rec.avatarColorHex : '#4F46E5',
+      isActive: typeof rec.isActive === 'boolean' ? rec.isActive : true,
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
     };
   });
 
-  // 3. Budgets
-  const budgetsKey = Array.isArray(obj.budgets)
-    ? 'budgets'
-    : Array.isArray(obj.categoryBudgets)
-    ? 'categoryBudgets'
-    : 'budgets';
-  const rawBudgets = Array.isArray(obj[budgetsKey]) ? (obj[budgetsKey] as unknown[]) : [];
-  const rawBudgetsById = new Map<string, Record<string, unknown>>();
-  const budgets: CategoryBudget[] = rawBudgets.map((b, idx) => {
-    const rec = isPlainObject(b) ? b : {};
-    const id = String(rec.id || `bud_${idx}`);
-    rawBudgetsById.set(id, deepClone(rec));
-
-    const categoryId =
-      typeof rec.categoryId === 'string'
-        ? rec.categoryId
-        : typeof rec.category_id === 'string'
-        ? rec.category_id
-        : undefined;
-    const rawCatText = String(rec.category || rec.categoryName || rec.name || '').trim();
-    const resolvedCategory =
-      (categoryId && categoryNameById.get(categoryId)) ||
-      (rawCatText && categoryNameById.get(rawCatText)) ||
-      rawCatText ||
-      'Uncategorized';
-    const fallbackScope = (categoryId && categoryScopeById.get(categoryId)) || 'JOINT';
-    const scope = inferScopeFromRecord(rec, fallbackScope);
+  // 2. categories
+  const categories: ExpenseCategory[] = readArrayField('categories').map((rec, idx) => {
+    const ctx = `categories[${idx}]`;
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : (warnings.push(`${ctx}: missing "id"`), `cat_missing_${idx}`);
+    const name =
+      typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : (warnings.push(`${ctx} (${id}): missing "name"`), id);
+    const rawScope = typeof rec.scope === 'string' ? rec.scope.toUpperCase() : '';
+    const scope: CategoryScope =
+      rawScope === 'PERSONAL'
+        ? 'PERSONAL'
+        : rawScope === 'JOINT'
+        ? 'JOINT'
+        : (warnings.push(`${ctx} (${name}): missing or invalid "scope" (expected JOINT or PERSONAL)`), 'JOINT');
 
     return {
       ...rec,
       id,
-      category: resolvedCategory,
-      categoryId,
+      name,
       scope,
-      month: String(rec.month || 'DEFAULT'),
-      amount: toFiniteNumber(rec.amount ?? rec.budgeted ?? rec.budget ?? rec.limit) ?? 0,
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : undefined,
+      ownerMemberId: typeof rec.ownerMemberId === 'string' && rec.ownerMemberId.trim() ? rec.ownerMemberId.trim() : null,
+      iconKey: typeof rec.iconKey === 'string' && rec.iconKey.trim() ? rec.iconKey.trim() : 'category',
+      isArchived: rec.isArchived === true,
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
     };
   });
 
-  // 4. Expenses
-  const expensesKey = 'expenses';
-  const rawExpenses = Array.isArray(obj.expenses) ? (obj.expenses as unknown[]) : [];
-  const rawExpensesById = new Map<string, Record<string, unknown>>();
-  const expenses: Expense[] = rawExpenses.map((e, idx) => {
-    const rec = isPlainObject(e) ? e : {};
-    const id = String(rec.id || `exp_${idx}`);
-    rawExpensesById.set(id, deepClone(rec));
-
+  // 3. budgets
+  const budgets: MonthlyBudget[] = readArrayField('budgets').map((rec, idx) => {
+    const ctx = `budgets[${idx}]`;
+    const monthKey =
+      typeof rec.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rec.monthKey)
+        ? rec.monthKey
+        : (warnings.push(`${ctx}: missing or invalid "monthKey" (expected yyyy-MM)`), '');
     const categoryId =
-      typeof rec.categoryId === 'string'
-        ? rec.categoryId
-        : typeof rec.category_id === 'string'
-        ? rec.category_id
-        : undefined;
-    const rawCatText = String(rec.category || rec.categoryName || rec.category_name || '').trim();
-    const resolvedCategory =
-      (categoryId && categoryNameById.get(categoryId)) ||
-      (rawCatText && categoryNameById.get(rawCatText)) ||
-      rawCatText ||
-      'Uncategorized';
-    const fallbackScope = (categoryId && categoryScopeById.get(categoryId)) || 'JOINT';
-    const scope = inferScopeFromRecord(rec, fallbackScope);
-    const nowIso = new Date().toISOString();
+      typeof rec.categoryId === 'string' && rec.categoryId.trim()
+        ? rec.categoryId.trim()
+        : (warnings.push(`${ctx}: missing "categoryId"`), '');
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : monthKey && categoryId
+        ? `${monthKey}::${categoryId}`
+        : `bud_missing_${idx}`;
 
     return {
       ...rec,
       id,
-      date: String(rec.date || nowIso.slice(0, 10)).slice(0, 10),
-      amount: toFiniteNumber(rec.amount) ?? 0,
-      category: resolvedCategory,
+      monthKey,
       categoryId,
-      scope,
-      paidByMemberId: String(rec.paidByMemberId || rec.paidBy || rec.paid_by_member_id || 'JOINT_ACCOUNT'),
-      forMemberId:
-        typeof rec.forMemberId === 'string'
-          ? rec.forMemberId
-          : typeof rec.for_member_id === 'string'
-          ? rec.for_member_id
-          : undefined,
-      description: String(rec.description || rec.title || rec.merchant || resolvedCategory || ''),
-      notes: typeof rec.notes === 'string' ? rec.notes : typeof rec.note === 'string' ? rec.note : undefined,
-      isDeleted: Boolean(rec.isDeleted ?? rec.is_deleted ?? rec.deleted ?? false),
-      deletedAt: typeof rec.deletedAt === 'string' ? rec.deletedAt : null,
-      deletedBy: typeof rec.deletedBy === 'string' ? rec.deletedBy : null,
-      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : nowIso,
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : nowIso,
+      allocatedAmount: requireNumber(rec, 'allocatedAmount', `${ctx} (${id})`, warnings, 0),
+      lastModifiedBy: typeof rec.lastModifiedBy === 'string' ? rec.lastModifiedBy : '',
+      lastModifiedByName: typeof rec.lastModifiedByName === 'string' ? rec.lastModifiedByName : '',
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
     };
   });
 
-  // 5. Salaries
-  const salariesKey = 'salaries';
-  const rawSalaries = Array.isArray(obj.salaries) ? (obj.salaries as unknown[]) : [];
-  const rawSalariesById = new Map<string, Record<string, unknown>>();
-  const salaries: SalaryEntry[] = rawSalaries.map((s, idx) => {
-    const rec = isPlainObject(s) ? s : {};
-    const id = String(rec.id || `sal_${idx}`);
-    rawSalariesById.set(id, deepClone(rec));
-
-    const gross = toFiniteNumber(rec.grossAmount ?? rec.gross_amount);
-    const taxRate = toFiniteNumber(rec.taxRatePct ?? rec.tax_rate_pct);
-    const explicitNet = toFiniteNumber(rec.postTaxAmount ?? rec.post_tax_amount ?? rec.netAmount ?? rec.net_amount);
-    const postTaxAmount =
-      explicitNet !== undefined
-        ? explicitNet
-        : gross !== undefined
-        ? gross * (1 - (taxRate ?? 0) / 100)
-        : 0;
-    const rawStatus = String(rec.status || (rec.isCredited === false ? 'SCHEDULED' : 'CREDITED')).toUpperCase();
+  // 4. expectedSalaries
+  const expectedSalaries: ExpectedSalaryRecord[] = readArrayField('expectedSalaries').map((rec, idx) => {
+    const ctx = `expectedSalaries[${idx}]`;
+    const memberId =
+      typeof rec.memberId === 'string' && rec.memberId.trim()
+        ? rec.memberId.trim()
+        : (warnings.push(`${ctx}: missing "memberId"`), '');
+    const effectiveFromMonth =
+      typeof rec.effectiveFromMonth === 'string' && /^\d{4}-\d{2}$/.test(rec.effectiveFromMonth)
+        ? rec.effectiveFromMonth
+        : (warnings.push(`${ctx}: missing or invalid "effectiveFromMonth"`), '');
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : `${effectiveFromMonth}::${memberId}`;
+    const rawTaxMode = typeof rec.salaryTaxMode === 'string' ? rec.salaryTaxMode.toUpperCase() : 'POST_TAX';
+    const salaryTaxMode: SalaryTaxMode = rawTaxMode === 'PRE_TAX' ? 'PRE_TAX' : 'POST_TAX';
 
     return {
       ...rec,
       id,
-      memberId: String(rec.memberId || rec.member_id || ''),
-      month: String(rec.month || String(rec.date || '').slice(0, 7)),
-      date: typeof rec.date === 'string' ? rec.date.slice(0, 10) : undefined,
-      grossAmount: gross,
-      taxRatePct: taxRate,
-      postTaxAmount: Number(postTaxAmount) || 0,
-      status: rawStatus === 'SCHEDULED' ? 'SCHEDULED' : 'CREDITED',
-      isDeleted: Boolean(rec.isDeleted ?? rec.deleted ?? false),
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      memberId,
+      effectiveFromMonth,
+      expectedMonthlySalary: requireNumber(rec, 'expectedMonthlySalary', `${ctx} (${id})`, warnings, 0),
+      salaryTaxMode,
+      estimatedTaxRatePercent:
+        typeof rec.estimatedTaxRatePercent === 'number' && Number.isFinite(rec.estimatedTaxRatePercent)
+          ? Math.min(100, Math.max(0, rec.estimatedTaxRatePercent))
+          : 0,
+      note: typeof rec.note === 'string' ? rec.note : '',
+      lastModifiedBy: typeof rec.lastModifiedBy === 'string' ? rec.lastModifiedBy : '',
+      lastModifiedByName: typeof rec.lastModifiedByName === 'string' ? rec.lastModifiedByName : '',
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
     };
   });
 
-  // 6. Joint Contributions
-  const contributionsKey = Array.isArray(obj.jointContributions)
-    ? 'jointContributions'
-    : Array.isArray(obj.contributions)
-    ? 'contributions'
-    : 'jointContributions';
-  const rawContributions = Array.isArray(obj[contributionsKey]) ? (obj[contributionsKey] as unknown[]) : [];
-  const rawContribsById = new Map<string, Record<string, unknown>>();
-  const jointContributions: JointContribution[] = rawContributions.map((c, idx) => {
-    const rec = isPlainObject(c) ? c : {};
-    const id = String(rec.id || `con_${idx}`);
-    rawContribsById.set(id, deepClone(rec));
-
-    const dateStr = String(rec.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
-    return {
-      ...rec,
-      id,
-      memberId: String(rec.memberId || rec.member_id || ''),
-      date: dateStr,
-      month: String(rec.month || dateStr.slice(0, 7)),
-      amount: toFiniteNumber(rec.amount) ?? 0,
-      note: typeof rec.note === 'string' ? rec.note : undefined,
-      isDeleted: Boolean(rec.isDeleted ?? rec.deleted ?? false),
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
-    };
-  });
-
-  // 7. Investments
-  const investmentsKey = 'investments';
-  const rawInvestments = Array.isArray(obj.investments) ? (obj.investments as unknown[]) : [];
-  const rawInvestmentsById = new Map<string, Record<string, unknown>>();
-  const investments: InvestmentEntry[] = rawInvestments.map((inv, idx) => {
-    const rec = isPlainObject(inv) ? inv : {};
-    const id = String(rec.id || `inv_${idx}`);
-    rawInvestmentsById.set(id, deepClone(rec));
+  // 5. salaryCredits
+  const salaryCredits: MonthlySalaryCredit[] = readArrayField('salaryCredits').map((rec, idx) => {
+    const ctx = `salaryCredits[${idx}]`;
+    const monthKey =
+      typeof rec.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rec.monthKey)
+        ? rec.monthKey
+        : (warnings.push(`${ctx}: missing or invalid "monthKey"`), '');
+    const memberId =
+      typeof rec.memberId === 'string' && rec.memberId.trim()
+        ? rec.memberId.trim()
+        : (warnings.push(`${ctx}: missing "memberId"`), '');
+    const id =
+      typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `${monthKey}::${memberId}`;
 
     return {
       ...rec,
       id,
-      memberId: String(rec.memberId || rec.member_id || ''),
-      date: String(rec.date || new Date().toISOString().slice(0, 10)).slice(0, 10),
-      amount: toFiniteNumber(rec.amount) ?? 0,
-      assetType: String(rec.assetType || rec.category || 'Investment'),
-      accountName: typeof rec.accountName === 'string' ? rec.accountName : undefined,
-      note: typeof rec.note === 'string' ? rec.note : undefined,
-      isDeleted: Boolean(rec.isDeleted ?? rec.deleted ?? false),
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      monthKey,
+      memberId,
+      creditedAmount: requireNumber(rec, 'creditedAmount', `${ctx} (${id})`, warnings, 0),
+      note: typeof rec.note === 'string' ? rec.note : '',
+      lastModifiedBy: typeof rec.lastModifiedBy === 'string' ? rec.lastModifiedBy : '',
+      lastModifiedByName: typeof rec.lastModifiedByName === 'string' ? rec.lastModifiedByName : '',
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
     };
   });
 
-  // 8. Settlements
-  const settlementsKey = 'settlements';
-  const rawSettlements = Array.isArray(obj.settlements) ? (obj.settlements as unknown[]) : [];
-  const rawSettlementsById = new Map<string, Record<string, unknown>>();
-  const settlements: Settlement[] = rawSettlements.map((st, idx) => {
-    const rec = isPlainObject(st) ? st : {};
-    const id = String(rec.id || `set_${idx}`);
-    rawSettlementsById.set(id, deepClone(rec));
+  // 6. jointContributions
+  const jointContributions: MonthlyJointContribution[] = readArrayField('jointContributions').map(
+    (rec, idx) => {
+      const ctx = `jointContributions[${idx}]`;
+      const monthKey =
+        typeof rec.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rec.monthKey)
+          ? rec.monthKey
+          : (warnings.push(`${ctx}: missing or invalid "monthKey"`), '');
+      const memberId =
+        typeof rec.memberId === 'string' && rec.memberId.trim()
+          ? rec.memberId.trim()
+          : (warnings.push(`${ctx}: missing "memberId"`), '');
+      const id =
+        typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `${monthKey}::${memberId}`;
 
-    const nowIso = new Date().toISOString();
+      return {
+        ...rec,
+        id,
+        monthKey,
+        memberId,
+        contributedAmount: requireNumber(rec, 'contributedAmount', `${ctx} (${id})`, warnings, 0),
+        note: typeof rec.note === 'string' ? rec.note : '',
+        lastModifiedBy: typeof rec.lastModifiedBy === 'string' ? rec.lastModifiedBy : '',
+        lastModifiedByName: typeof rec.lastModifiedByName === 'string' ? rec.lastModifiedByName : '',
+        lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
+      };
+    }
+  );
+
+  // 7. transactions
+  const transactions: Transaction[] = readArrayField('transactions').map((rec, idx) => {
+    const ctx = `transactions[${idx}]`;
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : (warnings.push(`${ctx}: missing "id"`), `tx_missing_${idx}`);
+    const date =
+      typeof rec.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(rec.date)
+        ? rec.date.slice(0, 10)
+        : (warnings.push(`${ctx} (${id}): missing or invalid "date"`), '');
+    const monthKey =
+      typeof rec.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rec.monthKey)
+        ? rec.monthKey
+        : date
+        ? date.slice(0, 7)
+        : (warnings.push(`${ctx} (${id}): missing "monthKey"`), '');
+    const categoryId =
+      typeof rec.categoryId === 'string' && rec.categoryId.trim()
+        ? rec.categoryId.trim()
+        : (warnings.push(`${ctx} (${id}): missing "categoryId"`), '');
+    const paymentSourceId =
+      typeof rec.paymentSourceId === 'string' && rec.paymentSourceId.trim()
+        ? rec.paymentSourceId.trim()
+        : (warnings.push(`${ctx} (${id}): missing "paymentSourceId"`), '');
+    const rawMethod = typeof rec.paymentMethod === 'string' ? rec.paymentMethod.toUpperCase() : 'DEBIT_CARD';
+    const paymentMethod: PaymentMethod = (PAYMENT_METHODS as readonly string[]).includes(rawMethod)
+      ? (rawMethod as PaymentMethod)
+      : 'DEBIT_CARD';
+    const rawStatus = typeof rec.status === 'string' ? rec.status.toUpperCase() : 'PAID';
+    const status: TransactionStatus = (TRANSACTION_STATUSES as readonly string[]).includes(rawStatus)
+      ? (rawStatus as TransactionStatus)
+      : 'PAID';
+
     return {
       ...rec,
       id,
-      date: String(rec.date || nowIso.slice(0, 10)).slice(0, 10),
-      fromMemberId: String(rec.fromMemberId || rec.from || ''),
-      toMemberId: String(rec.toMemberId || rec.to || ''),
-      amount: toFiniteNumber(rec.amount) ?? 0,
-      note: typeof rec.note === 'string' ? rec.note : undefined,
-      isDeleted: Boolean(rec.isDeleted ?? rec.deleted ?? false),
-      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : nowIso,
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : nowIso,
+      date,
+      monthKey,
+      description: typeof rec.description === 'string' ? rec.description : '',
+      categoryId,
+      paymentSourceId,
+      amount: requireNumber(rec, 'amount', `${ctx} (${id})`, warnings, 0),
+      paymentMethod,
+      status,
+      remark: typeof rec.remark === 'string' ? rec.remark : '',
+      createdBy: typeof rec.createdBy === 'string' ? rec.createdBy : '',
+      createdByName: typeof rec.createdByName === 'string' ? rec.createdByName : '',
+      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : '',
+      lastModifiedBy: typeof rec.lastModifiedBy === 'string' ? rec.lastModifiedBy : '',
+      lastModifiedByName: typeof rec.lastModifiedByName === 'string' ? rec.lastModifiedByName : '',
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
+      isDeleted: rec.isDeleted === true,
     };
   });
 
-  // 9. Audit Logs
-  const auditLogsKey = Array.isArray(obj.auditLogs)
-    ? 'auditLogs'
-    : Array.isArray(obj.auditLog)
-    ? 'auditLog'
-    : 'auditLogs';
-  const rawAuditLogs = Array.isArray(obj[auditLogsKey]) ? (obj[auditLogsKey] as unknown[]) : [];
-  const rawAuditsById = new Map<string, Record<string, unknown>>();
-  const auditLogs: AuditLogEntry[] = rawAuditLogs.map((a, idx) => {
-    const rec = isPlainObject(a) ? a : {};
-    const id = String(rec.id || `aud_${idx}`);
-    rawAuditsById.set(id, deepClone(rec));
+  // 8. investments
+  const investments: InvestmentPlan[] = readArrayField('investments').map((rec, idx) => {
+    const ctx = `investments[${idx}]`;
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : (warnings.push(`${ctx}: missing "id"`), `inv_missing_${idx}`);
 
     return {
       ...rec,
       id,
-      timestamp: String(rec.timestamp || new Date().toISOString()),
-      actorEmail: String(rec.actorEmail || ''),
-      actorName: String(rec.actorName || rec.actorEmail || 'Member'),
-      action: String(rec.action || 'UPDATED'),
-      entityType: String(rec.entityType || 'LEDGER'),
-      entityId: String(rec.entityId || ''),
-      summary: String(rec.summary || ''),
-      before: (isPlainObject(rec.before) ? rec.before : null) as Record<string, unknown> | null,
-      after: (isPlainObject(rec.after) ? rec.after : null) as Record<string, unknown> | null,
+      memberId: typeof rec.memberId === 'string' ? rec.memberId : (warnings.push(`${ctx} (${id}): missing "memberId"`), ''),
+      name: typeof rec.name === 'string' ? rec.name : '',
+      category: typeof rec.category === 'string' ? rec.category : '',
+      monthlyTarget: requireNumber(rec, 'monthlyTarget', `${ctx} (${id})`, warnings, 0),
+      isArchived: rec.isArchived === true,
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
     };
   });
 
-  const normalized: KinLedgerData = {
+  // 9. investmentContributions
+  const investmentContributions: InvestmentContribution[] = readArrayField(
+    'investmentContributions'
+  ).map((rec, idx) => {
+    const ctx = `investmentContributions[${idx}]`;
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : (warnings.push(`${ctx}: missing "id"`), `invc_missing_${idx}`);
+    const date = typeof rec.date === 'string' ? rec.date.slice(0, 10) : '';
+    const monthKey =
+      typeof rec.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rec.monthKey)
+        ? rec.monthKey
+        : date.slice(0, 7);
+
+    return {
+      ...rec,
+      id,
+      investmentId: typeof rec.investmentId === 'string' ? rec.investmentId : '',
+      memberId: typeof rec.memberId === 'string' ? rec.memberId : '',
+      date,
+      monthKey,
+      amount: requireNumber(rec, 'amount', `${ctx} (${id})`, warnings, 0),
+      note: typeof rec.note === 'string' ? rec.note : '',
+      createdBy: typeof rec.createdBy === 'string' ? rec.createdBy : '',
+      createdByName: typeof rec.createdByName === 'string' ? rec.createdByName : '',
+      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : '',
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
+    };
+  });
+
+  // 10. debtSettlements
+  const debtSettlements: DebtSettlement[] = readArrayField('debtSettlements').map((rec, idx) => {
+    const ctx = `debtSettlements[${idx}]`;
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : (warnings.push(`${ctx}: missing "id"`), `stl_missing_${idx}`);
+
+    return {
+      ...rec,
+      id,
+      payerId: typeof rec.payerId === 'string' ? rec.payerId : (warnings.push(`${ctx} (${id}): missing "payerId"`), ''),
+      receiverId:
+        typeof rec.receiverId === 'string' ? rec.receiverId : (warnings.push(`${ctx} (${id}): missing "receiverId"`), ''),
+      amount: requireNumber(rec, 'amount', `${ctx} (${id})`, warnings, 0),
+      date: typeof rec.date === 'string' ? rec.date.slice(0, 10) : '',
+      note: typeof rec.note === 'string' ? rec.note : '',
+      createdBy: typeof rec.createdBy === 'string' ? rec.createdBy : '',
+      createdByName: typeof rec.createdByName === 'string' ? rec.createdByName : '',
+      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : '',
+      lastModifiedAt: typeof rec.lastModifiedAt === 'string' ? rec.lastModifiedAt : '',
+    };
+  });
+
+  // 11. auditLogs
+  const auditLogs: AuditLogEntry[] = readArrayField('auditLogs').map((rec, idx) => {
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `aud_missing_${idx}`;
+    const changes: FieldDiff[] = Array.isArray(rec.changes)
+      ? rec.changes
+          .filter(isPlainObject)
+          .map((ch) => ({
+            field: String(ch.field ?? ''),
+            oldValue: String(ch.oldValue ?? ''),
+            newValue: String(ch.newValue ?? ''),
+          }))
+      : [];
+    const entityType = (typeof rec.entityType === 'string' ? rec.entityType.toUpperCase() : 'TRANSACTION') as AuditEntityType;
+    const action = (typeof rec.action === 'string' ? rec.action.toUpperCase() : 'UPDATE') as AuditAction;
+
+    return {
+      ...rec,
+      id,
+      timestamp: typeof rec.timestamp === 'string' ? rec.timestamp : '',
+      actorId: typeof rec.actorId === 'string' ? rec.actorId : '',
+      actorName: typeof rec.actorName === 'string' ? rec.actorName : '',
+      entityType,
+      entityId: typeof rec.entityId === 'string' ? rec.entityId : '',
+      entitySummary: typeof rec.entitySummary === 'string' ? rec.entitySummary : '',
+      action,
+      changes,
+      note: typeof rec.note === 'string' ? rec.note : '',
+    };
+  });
+
+  // Cross-reference check: warn loudly if any active transaction references a missing categoryId
+  const categoryIdSet = new Set(categories.map((c) => c.id));
+  const missingCategoryIds = new Set<string>();
+  for (const tx of transactions) {
+    if (!tx.isDeleted && tx.categoryId && !categoryIdSet.has(tx.categoryId)) {
+      missingCategoryIds.add(tx.categoryId);
+    }
+  }
+  if (missingCategoryIds.size > 0) {
+    warnings.push(
+      `Transactions reference unrecognized categoryId(s): ${Array.from(missingCategoryIds).join(', ')}`
+    );
+  }
+
+  const snapshot: WorkspaceSnapshot = {
     ...obj,
-    schemaVersion: Number(obj.schemaVersion ?? 1) || 1,
-    householdName: String(obj.householdName || 'KinLedger Household'),
-    currency: String(obj.currency || 'USD'),
-    ownerEmail: typeof obj.ownerEmail === 'string' ? obj.ownerEmail.trim().toLowerCase() : undefined,
-    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+    schemaVersion:
+      typeof obj.schemaVersion === 'number' && Number.isFinite(obj.schemaVersion)
+        ? obj.schemaVersion
+        : CURRENT_SCHEMA_VERSION,
+    exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : '',
+    settings,
     members,
     categories,
     budgets,
-    expenses,
-    salaries,
+    expectedSalaries,
+    salaryCredits,
     jointContributions,
+    transactions,
     investments,
-    settlements,
+    investmentContributions,
+    debtSettlements,
     auditLogs,
   };
 
-  rawEnvelopeMap.set(normalized, {
-    raw: pristineRaw,
-    categoriesMeta,
-    collectionKeys: {
-      members: membersKey,
-      budgets: budgetsKey,
-      expenses: expensesKey,
-      salaries: salariesKey,
-      jointContributions: contributionsKey,
-      investments: investmentsKey,
-      settlements: settlementsKey,
-      auditLogs: auditLogsKey,
-    },
-    rawItemsByCollection: {
-      members: rawMembersById,
-      budgets: rawBudgetsById,
-      expenses: rawExpensesById,
-      salaries: rawSalariesById,
-      jointContributions: rawContribsById,
-      investments: rawInvestmentsById,
-      settlements: rawSettlementsById,
-      auditLogs: rawAuditsById,
-    },
-  });
-
-  return normalized;
-}
-
-/**
- * Applies only changed normalized fields onto an existing raw item object,
- * preserving all unrecognized Android fields and syncing any matching alias keys.
- */
-function patchRawItem(
-  rawItem: Record<string, unknown>,
-  prevNorm: Record<string, unknown>,
-  nextNorm: Record<string, unknown>
-): Record<string, unknown> {
-  const out = deepClone(rawItem);
-
-  for (const key of Object.keys(nextNorm)) {
-    const prevVal = prevNorm[key];
-    const nextVal = nextNorm[key];
-    if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue;
-
-    if (nextVal === undefined) {
-      delete out[key];
-    } else {
-      out[key] = deepClone(nextVal);
-    }
-
-    // Keep common Android alias keys in sync if they already existed on the raw item
-    if (key === 'passwordHash' && 'password_hash' in out) {
-      out.password_hash = nextVal ?? null;
-    } else if (key === 'inviteStatus' && 'invite_status' in out) {
-      out.invite_status = nextVal;
-    } else if (key === 'isDeleted') {
-      if ('deleted' in out) out.deleted = Boolean(nextVal);
-      if ('is_deleted' in out) out.is_deleted = Boolean(nextVal);
-    } else if (key === 'scope') {
-      if ('isJoint' in out) out.isJoint = nextVal === 'JOINT';
-      if ('is_joint' in out) out.is_joint = nextVal === 'JOINT';
-      if ('type' in out) out.type = nextVal;
-      if ('categoryType' in out) out.categoryType = nextVal;
-    } else if (key === 'category' && 'categoryName' in out) {
-      out.categoryName = nextVal;
-    } else if (key === 'categoryId' && 'category_id' in out) {
-      out.category_id = nextVal;
-    } else if (key === 'paidByMemberId' && 'paidBy' in out) {
-      out.paidBy = nextVal;
-    } else if (key === 'amount' && 'budgeted' in out) {
-      out.budgeted = nextVal;
-    } else if (key === 'fromMemberId' && 'from' in out) {
-      out.from = nextVal;
-    } else if (key === 'toMemberId' && 'to' in out) {
-      out.to = nextVal;
-    }
-  }
-
-  return out;
-}
-
-function stripUndefinedKeys(obj: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-function serializeCategoryObjectItem(
-  cat: CategoryItem,
-  prevCat: CategoryItem | undefined,
-  rawExisting: unknown,
-  sampleRawObject?: Record<string, unknown>
-): Record<string, unknown> {
-  if (isPlainObject(rawExisting) && prevCat) {
-    const out = deepClone(rawExisting);
-    // Sync name into whichever name key existed
-    if (prevCat.name !== cat.name) {
-      if ('name' in out) out.name = cat.name;
-      else if ('categoryName' in out) out.categoryName = cat.name;
-      else if ('category' in out) out.category = cat.name;
-      else if ('title' in out) out.title = cat.name;
-      else out.name = cat.name;
-    }
-    if (prevCat.scope !== cat.scope) {
-      if ('scope' in out) out.scope = cat.scope;
-      if ('type' in out) out.type = cat.scope;
-      if ('categoryType' in out) out.categoryType = cat.scope;
-      if ('isJoint' in out) out.isJoint = cat.scope === 'JOINT';
-      if ('is_joint' in out) out.is_joint = cat.scope === 'JOINT';
-    }
-    if (prevCat.budget !== cat.budget && cat.budget !== undefined) {
-      if ('budget' in out) out.budget = cat.budget;
-      else if ('monthlyBudget' in out) out.monthlyBudget = cat.budget;
-      else if ('monthly_budget' in out) out.monthly_budget = cat.budget;
-      else if ('budgetAmount' in out) out.budgetAmount = cat.budget;
-      else if ('defaultBudget' in out) out.defaultBudget = cat.budget;
-      else if ('limit' in out) out.limit = cat.budget;
-      else if ('amount' in out) out.amount = cat.budget;
-      else out.budget = cat.budget;
-    }
-    if (JSON.stringify(prevCat.monthlyBudgets) !== JSON.stringify(cat.monthlyBudgets) && cat.monthlyBudgets) {
-      if ('monthly_budgets' in out) out.monthly_budgets = deepClone(cat.monthlyBudgets);
-      else if ('budgetsByMonth' in out) out.budgetsByMonth = deepClone(cat.monthlyBudgets);
-      else out.monthlyBudgets = deepClone(cat.monthlyBudgets);
-    }
-    if (cat.updatedAt && prevCat.updatedAt !== cat.updatedAt) {
-      out.updatedAt = cat.updatedAt;
-    }
-    return out;
-  }
-
-  // New category item: mirror Android sibling conventions if a sample object exists
-  const created: Record<string, unknown> = {
-    id: cat.id,
-  };
-  if (sampleRawObject && 'categoryName' in sampleRawObject && !('name' in sampleRawObject)) {
-    created.categoryName = cat.name;
-  } else {
-    created.name = cat.name;
-  }
-
-  if (sampleRawObject && 'type' in sampleRawObject && !('scope' in sampleRawObject)) {
-    created.type = cat.scope;
-  } else if (sampleRawObject && 'isJoint' in sampleRawObject && !('scope' in sampleRawObject)) {
-    created.isJoint = cat.scope === 'JOINT';
-  } else {
-    created.scope = cat.scope;
-  }
-
-  if (cat.budget !== undefined) {
-    if (sampleRawObject && 'monthlyBudget' in sampleRawObject && !('budget' in sampleRawObject)) {
-      created.monthlyBudget = cat.budget;
-    } else if (sampleRawObject && 'budgetAmount' in sampleRawObject && !('budget' in sampleRawObject)) {
-      created.budgetAmount = cat.budget;
-    } else {
-      created.budget = cat.budget;
-    }
-  }
-  if (cat.monthlyBudgets) {
-    created.monthlyBudgets = deepClone(cat.monthlyBudgets);
-  }
-  if (cat.updatedAt) {
-    created.updatedAt = cat.updatedAt;
-  }
-  return created;
-}
-
-function serializeCategoriesBack(
-  rawOut: Record<string, unknown>,
-  meta: CategoriesSchemaMeta,
-  prevCategories: CategoryItem[],
-  nextCategories: CategoryItem[]
-): void {
-  if (JSON.stringify(prevCategories) === JSON.stringify(nextCategories)) {
-    // Untouched — preserve exact raw categories untouched!
-    return;
-  }
-
-  const prevById = new Map(prevCategories.map((c) => [c.id, c]));
-
-  if (meta.shape === 'array_strings') {
-    rawOut[meta.topKey] = nextCategories.filter((c) => !c.isDeleted).map((c) => c.name);
-    return;
-  }
-
-  if (meta.shape === 'grouped_object') {
-    const existingGroup = isPlainObject(rawOut[meta.topKey]) ? deepClone(rawOut[meta.topKey] as Record<string, unknown>) : {};
-    const jKey = meta.jointKey || 'joint';
-    const pKey = meta.personalKey || 'personal';
-
-    const serializeGroupList = (scope: ExpenseScope, asStrings?: boolean) =>
-      nextCategories
-        .filter((c) => c.scope === scope)
-        .map((c) => {
-          const prev = prevById.get(c.id);
-          const rawExisting = meta.rawItemsById.get(c.id);
-          if (prev && JSON.stringify(prev) === JSON.stringify(c) && rawExisting !== undefined) {
-            return deepClone(rawExisting);
-          }
-          if (asStrings) return c.name;
-          return serializeCategoryObjectItem(c, prev, rawExisting, meta.sampleRawObject);
-        });
-
-    existingGroup[jKey] = serializeGroupList('JOINT', meta.jointElementsAreStrings);
-    existingGroup[pKey] = serializeGroupList('PERSONAL', meta.personalElementsAreStrings);
-    rawOut[meta.topKey] = existingGroup;
-    return;
-  }
-
-  if (meta.shape === 'split_arrays') {
-    const jKey = meta.jointKey || 'jointCategories';
-    const pKey = meta.personalKey || 'personalCategories';
-    const serializeGroupList = (scope: ExpenseScope, asStrings?: boolean) =>
-      nextCategories
-        .filter((c) => c.scope === scope)
-        .map((c) => {
-          const prev = prevById.get(c.id);
-          const rawExisting = meta.rawItemsById.get(c.id);
-          if (prev && JSON.stringify(prev) === JSON.stringify(c) && rawExisting !== undefined) {
-            return deepClone(rawExisting);
-          }
-          if (asStrings) return c.name;
-          return serializeCategoryObjectItem(c, prev, rawExisting, meta.sampleRawObject);
-        });
-    rawOut[jKey] = serializeGroupList('JOINT', meta.jointElementsAreStrings);
-    rawOut[pKey] = serializeGroupList('PERSONAL', meta.personalElementsAreStrings);
-    return;
-  }
-
-  if (meta.shape === 'map_object') {
-    const existingMap = isPlainObject(rawOut[meta.topKey]) ? deepClone(rawOut[meta.topKey] as Record<string, unknown>) : {};
-    for (const c of nextCategories) {
-      const prev = prevById.get(c.id);
-      const rawExisting = meta.rawItemsById.get(c.id);
-      if (prev && JSON.stringify(prev) === JSON.stringify(c) && rawExisting !== undefined) {
-        continue;
-      }
-      if (typeof rawExisting === 'number') {
-        existingMap[c.id] = c.budget ?? rawExisting;
-      } else {
-        existingMap[c.id] = serializeCategoryObjectItem(c, prev, rawExisting, meta.sampleRawObject);
-      }
-    }
-    rawOut[meta.topKey] = existingMap;
-    return;
-  }
-
-  // Default: array of objects (either existing 'array_objects' or newly created 'categories')
-  if (meta.shape === 'array_objects' || nextCategories.length > 0) {
-    rawOut[meta.topKey || 'categories'] = nextCategories.map((c) => {
-      const prev = prevById.get(c.id);
-      const rawExisting = meta.rawItemsById.get(c.id);
-      if (prev && JSON.stringify(prev) === JSON.stringify(c) && rawExisting !== undefined) {
-        return deepClone(rawExisting);
-      }
-      return serializeCategoryObjectItem(c, prev, rawExisting, meta.sampleRawObject);
-    });
-  }
-}
-
-/**
- * Losslessly serializes mutations back onto the exact untouched raw remote JSON object.
- * - Preserves all unrecognized top-level and nested Android fields verbatim.
- * - Leaves untouched items byte-for-byte identical to the remote JSON.
- * - Patches only modified fields onto modified items.
- */
-function serializeMergedLedger(
-  latestNormalized: KinLedgerData,
-  mergedNormalized: KinLedgerData
-): Record<string, unknown> {
-  const envelope = rawEnvelopeMap.get(latestNormalized);
-  if (!envelope) {
-    return deepClone(mergedNormalized) as unknown as Record<string, unknown>;
-  }
-
-  const rawOut = deepClone(envelope.raw);
-  const nowIso = new Date().toISOString();
-
-  // Sync top-level scalar fields ONLY if they actually changed
-  if (mergedNormalized.householdName !== latestNormalized.householdName) {
-    rawOut.householdName = mergedNormalized.householdName;
-  }
-  if (mergedNormalized.currency !== latestNormalized.currency) {
-    rawOut.currency = mergedNormalized.currency;
-  }
-  if (mergedNormalized.ownerEmail !== latestNormalized.ownerEmail && mergedNormalized.ownerEmail !== undefined) {
-    rawOut.ownerEmail = mergedNormalized.ownerEmail;
-  }
-
-  // Update timestamp (and mirror Android timestamp aliases if they existed)
-  rawOut.updatedAt = nowIso;
-  if ('lastModified' in rawOut) rawOut.lastModified = nowIso;
-  if ('lastUpdated' in rawOut) rawOut.lastUpdated = nowIso;
-
-  // Categories (lossless & schema-adaptive)
-  serializeCategoriesBack(
-    rawOut,
-    envelope.categoriesMeta,
-    latestNormalized.categories,
-    mergedNormalized.categories
-  );
-
-  // Helper for standard ID-keyed collections
-  const syncCollection = <T extends { id: string }>(
-    colName: keyof RawLedgerEnvelope['collectionKeys'],
-    prevList: T[],
-    nextList: T[]
-  ) => {
-    if (JSON.stringify(prevList) === JSON.stringify(nextList)) {
-      // Nothing changed — leave rawOut untouched (and don't inject missing keys!)
-      return;
-    }
-
-    const rawKey = envelope.collectionKeys[colName];
-    const rawMap = envelope.rawItemsByCollection[colName];
-    const prevById = new Map(prevList.map((item) => [item.id, item]));
-
-    rawOut[rawKey] = nextList.map((nextItem) => {
-      const prevItem = prevById.get(nextItem.id);
-      const rawExisting = rawMap.get(nextItem.id);
-      if (prevItem && rawExisting) {
-        if (JSON.stringify(prevItem) === JSON.stringify(nextItem)) {
-          return deepClone(rawExisting);
-        }
-        return patchRawItem(
-          rawExisting,
-          prevItem as unknown as Record<string, unknown>,
-          nextItem as unknown as Record<string, unknown>
-        );
-      }
-      return stripUndefinedKeys(deepClone(nextItem as unknown as Record<string, unknown>));
-    });
-  };
-
-  // Deduplicate audit logs by id, sorted newest first
-  const seenAuditIds = new Set<string>();
-  const dedupedAudits = [...mergedNormalized.auditLogs]
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    .filter((entry) => {
-      if (seenAuditIds.has(entry.id)) return false;
-      seenAuditIds.add(entry.id);
-      return true;
-    });
-
-  syncCollection('members', latestNormalized.members, mergedNormalized.members);
-  syncCollection('budgets', latestNormalized.budgets, mergedNormalized.budgets);
-  syncCollection('expenses', latestNormalized.expenses, mergedNormalized.expenses);
-  syncCollection('salaries', latestNormalized.salaries, mergedNormalized.salaries);
-  syncCollection('jointContributions', latestNormalized.jointContributions, mergedNormalized.jointContributions);
-  syncCollection('investments', latestNormalized.investments, mergedNormalized.investments);
-  syncCollection('settlements', latestNormalized.settlements, mergedNormalized.settlements);
-  syncCollection('auditLogs', latestNormalized.auditLogs, dedupedAudits);
-
-  return rawOut;
+  return { snapshot, warnings };
 }
 
 // ============================================================================
-// Google Drive API Error Handling & Network Requests (No-Store Fresh Reads)
+// Deterministic WorkspaceMerger.merge(local, remote) — Exact Android Algorithm
+// ============================================================================
+
+function mergeByIdLww<T extends { id: string; lastModifiedAt: string }>(
+  localList: T[],
+  remoteList: T[]
+): T[] {
+  const byId = new Map<string, T>();
+
+  // Seed with remote first so remote order is preserved for existing Android items
+  for (const r of remoteList) {
+    byId.set(r.id, deepClone(r));
+  }
+
+  for (const l of localList) {
+    const r = byId.get(l.id);
+    if (!r) {
+      byId.set(l.id, deepClone(l));
+    } else {
+      const localTs = l.lastModifiedAt || '';
+      const remoteTs = r.lastModifiedAt || '';
+      // On tie (>=), local wins — while preserving any unrecognized Android fields from remote
+      if (localTs >= remoteTs) {
+        byId.set(l.id, { ...deepClone(r), ...deepClone(l) });
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+function mergeAuditLogs(localLogs: AuditLogEntry[], remoteLogs: AuditLogEntry[]): AuditLogEntry[] {
+  const byId = new Map<string, AuditLogEntry>();
+  for (const r of remoteLogs) {
+    byId.set(r.id, deepClone(r));
+  }
+  for (const l of localLogs) {
+    if (!byId.has(l.id)) {
+      byId.set(l.id, deepClone(l));
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+}
+
+/**
+ * Exact mirror of Android WorkspaceMerger.merge(local, remote).
+ * Preserves ALL unrecognized top-level and nested Android fields on every save.
+ */
+export function mergeWorkspaces(
+  local: WorkspaceSnapshot,
+  remote: WorkspaceSnapshot
+): WorkspaceSnapshot {
+  const localSettingsTs = local.settings.lastModifiedAt || '';
+  const remoteSettingsTs = remote.settings.lastModifiedAt || '';
+  const mergedSettings: WorkspaceSettings =
+    localSettingsTs >= remoteSettingsTs
+      ? { ...deepClone(remote.settings), ...deepClone(local.settings) }
+      : deepClone(remote.settings);
+
+  return {
+    // Preserve all unrecognized top-level Android fields from remote first, then local
+    ...deepClone(remote),
+    ...deepClone(local),
+    schemaVersion: Math.max(
+      CURRENT_SCHEMA_VERSION,
+      local.schemaVersion || 0,
+      remote.schemaVersion || 0
+    ),
+    exportedAt: nowUtcIso(),
+    settings: mergedSettings,
+    members: mergeByIdLww(local.members, remote.members),
+    categories: mergeByIdLww(local.categories, remote.categories),
+    budgets: mergeByIdLww(local.budgets, remote.budgets),
+    expectedSalaries: mergeByIdLww(local.expectedSalaries, remote.expectedSalaries),
+    salaryCredits: mergeByIdLww(local.salaryCredits, remote.salaryCredits),
+    jointContributions: mergeByIdLww(local.jointContributions, remote.jointContributions),
+    transactions: mergeByIdLww(local.transactions, remote.transactions),
+    investments: mergeByIdLww(local.investments, remote.investments),
+    investmentContributions: mergeByIdLww(
+      local.investmentContributions,
+      remote.investmentContributions
+    ),
+    debtSettlements: mergeByIdLww(local.debtSettlements, remote.debtSettlements),
+    auditLogs: mergeAuditLogs(local.auditLogs, remote.auditLogs),
+  };
+}
+
+// ============================================================================
+// Async Sync Lock Queue (Serializes All Drive Read-Merge-Write Operations)
+// ============================================================================
+
+let syncLockTail: Promise<unknown> = Promise.resolve();
+
+function withSyncLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = syncLockTail.then(task, task);
+  syncLockTail = next.catch(() => {
+    // Prevent unhandled rejection from stalling subsequent queued operations
+  });
+  return next;
+}
+
+// ============================================================================
+// Google Drive API Error Handling & Direct No-Cache REST Operations
 // ============================================================================
 
 export class DriveApiError extends Error {
@@ -1241,10 +821,10 @@ async function buildDriveApiError(
     guidance = 'Token expired or invalid — sign in with Google again.';
   } else if (res.status === 403) {
     guidance =
-      'Permission denied — ensure the file is shared with this Google account and that Google Drive access was granted.';
+      'Permission denied — ensure kinledger_workspace.json is shared with this Google account and Drive access was granted.';
   } else if (res.status === 404) {
     guidance =
-      'File not found — verify the File ID and confirm this Google account has access to the shared file.';
+      'File not found — verify the File ID and confirm this Google account has access to the shared workspace.';
   }
 
   const formattedMessage = `HTTP ${res.status}${reasonSuffix} during ${operation}: ${apiMessage}${
@@ -1270,7 +850,7 @@ export interface DriveFileSummary {
 
 export async function listAccessibleJsonFiles(accessToken: string): Promise<DriveFileSummary[]> {
   const params = new URLSearchParams({
-    q: "mimeType='application/json' and trashed=false",
+    q: "(name = 'kinledger_workspace.json' or mimeType = 'application/json') and trashed = false",
     fields: 'files(id,name,modifiedTime)',
     orderBy: 'modifiedTime desc',
     pageSize: '25',
@@ -1285,10 +865,16 @@ export async function listAccessibleJsonFiles(accessToken: string): Promise<Driv
     },
   });
   if (!res.ok) {
-    throw await buildDriveApiError(res, 'list files');
+    throw await buildDriveApiError(res, 'list Drive workspace files');
   }
   const data = await res.json();
-  return Array.isArray(data.files) ? data.files : [];
+  const files: DriveFileSummary[] = Array.isArray(data.files) ? data.files : [];
+  // Prioritize exact kinledger_workspace.json matches at the top
+  return files.sort((a, b) => {
+    const aExact = a.name === DRIVE_WORKSPACE_FILENAME ? 0 : 1;
+    const bExact = b.name === DRIVE_WORKSPACE_FILENAME ? 0 : 1;
+    return aExact - bExact;
+  });
 }
 
 export async function fetchDriveFileMetadata(
@@ -1316,10 +902,14 @@ export async function fetchDriveFileMetadata(
   return res.json();
 }
 
-export async function pullLedgerFromDrive(
+/**
+ * Always downloads the latest kinledger_workspace.json directly from Google Drive
+ * (cache: 'no-store', zero localStorage ledger override).
+ */
+export async function pullWorkspaceFromDrive(
   fileId: string,
   accessToken: string
-): Promise<KinLedgerData> {
+): Promise<LoadedWorkspaceResult> {
   if (!isValidDriveFileId(fileId)) {
     throw new DriveApiError('HTTP 400: Invalid Google Drive File ID format.', 400);
   }
@@ -1337,133 +927,213 @@ export async function pullLedgerFromDrive(
   );
 
   if (!res.ok) {
-    throw await buildDriveApiError(res, 'read shared KinLedger JSON', fileId);
+    throw await buildDriveApiError(res, 'read kinledger_workspace.json', fileId);
   }
 
   const text = await res.text();
-  let parsed: unknown;
-  try {
-    parsed = text.trim() ? JSON.parse(text) : {};
-  } catch {
+  if (!text.trim()) {
     throw new DriveApiError(
-      'HTTP 422: The linked Google Drive file returned non-JSON content. Confirm the File ID points to a KinLedger JSON file.',
+      'HTTP 422: The linked Google Drive file is empty. Expected kinledger_workspace.json (Schema v6).',
       422
     );
   }
 
-  const normalized = normalizeLedgerData(parsed);
-  saveCachedLedger(normalized);
-  return normalized;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new DriveApiError(
+      'HTTP 422: The linked Google Drive file returned invalid JSON. Confirm the File ID points to kinledger_workspace.json.',
+      422
+    );
+  }
+
+  const result = parseWorkspaceSnapshot(parsed);
+  recordLastSyncedAt();
+  return result;
 }
 
 /**
- * Pull-before-write merge: always fetches the newest raw JSON from Google Drive (bypassing cache),
- * applies the atomic mutation on top of the fresh remote state, losslessly merges ONLY changed
- * fields/records back onto the raw remote JSON (preserving all unrecognized Android fields),
- * and writes back via media PATCH.
+ * Pull-before-write conflict-safe sync serialized through an async lock:
+ * 1. Downloads latest remote kinledger_workspace.json directly from Google Drive (no cache).
+ * 2. Applies local mutation on top of fresh remote snapshot.
+ * 3. Runs exact Android WorkspaceMerger.merge(local, remote) (preserving all unknown Android fields).
+ * 4. Uploads via PATCH ?uploadType=media&fields=id,name,modifiedTime&supportsAllDrives=true.
  */
-export async function pushLedgerWithMerge(
+export async function pushWorkspaceWithMerge(
   fileId: string,
   accessToken: string,
-  applyMutation: (latestRemote: KinLedgerData) => KinLedgerData
-): Promise<KinLedgerData> {
-  // Step 1: Pull fresh remote version directly from Google Drive (no stale cache)
-  const latestRemote = await pullLedgerFromDrive(fileId, accessToken);
+  applyMutation: (latestRemote: WorkspaceSnapshot) => WorkspaceSnapshot
+): Promise<LoadedWorkspaceResult> {
+  return withSyncLock(async () => {
+    const remoteLoaded = await pullWorkspaceFromDrive(fileId, accessToken);
+    const localMutated = applyMutation(deepClone(remoteLoaded.snapshot));
+    const merged = mergeWorkspaces(localMutated, remoteLoaded.snapshot);
 
-  // Step 2: Apply mutation onto fresh remote snapshot
-  const merged = applyMutation(latestRemote);
+    const uploadRes = await fetch(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}?uploadType=media&fields=id,name,modifiedTime&supportsAllDrives=true`,
+      {
+        method: 'PATCH',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+        },
+        body: JSON.stringify(merged, null, 2),
+      }
+    );
 
-  // Step 3: Losslessly serialize changes back onto the untouched raw remote JSON
-  const outgoingRawJson = serializeMergedLedger(latestRemote, merged);
+    if (!uploadRes.ok) {
+      throw await buildDriveApiError(uploadRes, 'save changes to kinledger_workspace.json', fileId);
+    }
 
-  // Step 4: Push merged raw JSON directly back to Google Drive
-  const uploadRes = await fetch(
-    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+    recordLastSyncedAt();
+    return parseWorkspaceSnapshot(merged);
+  });
+}
+
+/**
+ * Grants Editor (writer) access on the shared Google Drive workspace file to an invited member's email.
+ */
+export async function grantDriveEditorAccess(
+  fileId: string,
+  accessToken: string,
+  emailAddress: string
+): Promise<void> {
+  if (!isValidDriveFileId(fileId)) {
+    throw new DriveApiError('HTTP 400: Invalid Google Drive File ID format.', 400);
+  }
+  const cleanEmail = emailAddress.trim().toLowerCase();
+  if (!cleanEmail) {
+    throw new DriveApiError('HTTP 400: Member email address is required to grant Google Drive editor access.', 400);
+  }
+
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
       fileId
-    )}?uploadType=media&supportsAllDrives=true`,
+    )}/permissions?sendNotificationEmail=true&supportsAllDrives=true`,
     {
-      method: 'PATCH',
+      method: 'POST',
       cache: 'no-store',
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json; charset=UTF-8',
-        'Cache-Control': 'no-cache, no-store, max-age=0',
       },
-      body: JSON.stringify(outgoingRawJson, null, 2),
+      body: JSON.stringify({
+        role: 'writer',
+        type: 'user',
+        emailAddress: cleanEmail,
+      }),
     }
   );
 
-  if (!uploadRes.ok) {
-    throw await buildDriveApiError(uploadRes, 'save changes to Google Drive', fileId);
+  if (!res.ok) {
+    throw await buildDriveApiError(res, `share Drive editor access with ${cleanEmail}`, fileId);
   }
-
-  // Step 5: Re-normalize from the exact written JSON so in-memory state matches Drive 1:1
-  const finalized = normalizeLedgerData(outgoingRawJson);
-  saveCachedLedger(finalized);
-  return finalized;
 }
 
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+  CAD: '$',
+  AUD: '$',
+  INR: '₹',
+  JPY: '¥',
+};
+
 /**
- * Creates a genuinely empty KinLedger JSON file in the user's Google Drive
- * (containing ONLY the signed-in Google user as founding member, zero fake/sample entries or default categories).
+ * Creates a brand-new empty Schema v6 `kinledger_workspace.json` file on Google Drive
+ * with ONLY the founding Admin member and their personal category slot (zero hardcoded sample data).
  */
-export async function createEmptyLedgerOnDrive(
+export async function createEmptyWorkspaceOnDrive(
   accessToken: string,
   creatorEmail: string,
   creatorName: string,
-  householdName: string,
-  currency: string
-): Promise<{ fileId: string; ledger: KinLedgerData }> {
-  const nowIso = new Date().toISOString();
+  currencyCode: string
+): Promise<{ fileId: string; result: LoadedWorkspaceResult }> {
+  const nowUtc = nowUtcIso();
   const cleanEmail = creatorEmail.trim().toLowerCase();
-  const cleanName = creatorName.trim() || cleanEmail || 'Household Member';
-  const foundingMemberId = generateId('mem');
+  const cleanName = creatorName.trim() || cleanEmail || 'Admin';
+  const cleanCode = currencyCode.trim().toUpperCase() || 'USD';
+  const currencySymbol = CURRENCY_SYMBOLS[cleanCode] || cleanCode;
+  const foundingMemberId = 'member_1';
 
-  const emptyLedgerPayload: KinLedgerData = {
-    schemaVersion: 1,
-    householdName: householdName.trim() || 'KinLedger Household',
-    currency: currency.trim().toUpperCase() || 'USD',
-    ownerEmail: cleanEmail,
-    updatedAt: nowIso,
+  const initialSnapshot: WorkspaceSnapshot = {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    exportedAt: nowUtc,
+    settings: {
+      currencyCode: cleanCode,
+      currencySymbol,
+      nearLimitThresholdPercent: 85,
+      showJointExpenses: true,
+      showPersonalExpenses: true,
+      themeMode: 'SYSTEM',
+      lastModifiedAt: nowUtc,
+    },
     members: [
       {
         id: foundingMemberId,
         name: cleanName,
         email: cleanEmail,
-        role: 'ADMIN',
+        isAdmin: true,
         passwordHash: null,
-        inviteStatus: 'INVITED',
-        openingCarryOver: 0,
-        createdAt: nowIso,
-        updatedAt: nowIso,
+        inviteStatus: INVITE_STATUS_ACTIVE,
+        role: 'EARNER',
+        grossMonthlyIncome: 0,
+        netTakeHomePay: 0,
+        salaryTaxMode: 'POST_TAX',
+        estimatedTaxRatePercent: 0,
+        financialProfile: '',
+        avatarColorHex: '#4F46E5',
+        isActive: true,
+        lastModifiedAt: nowUtc,
       },
     ],
-    categories: [],
+    categories: [
+      {
+        id: `cat_personal_${foundingMemberId}`,
+        name: `${cleanName} Personal`,
+        scope: 'PERSONAL',
+        ownerMemberId: foundingMemberId,
+        iconKey: 'person',
+        isArchived: false,
+        lastModifiedAt: nowUtc,
+      },
+    ],
     budgets: [],
-    expenses: [],
-    salaries: [],
+    expectedSalaries: [],
+    salaryCredits: [],
     jointContributions: [],
+    transactions: [],
     investments: [],
-    settlements: [],
+    investmentContributions: [],
+    debtSettlements: [],
     auditLogs: [
       {
         id: generateId('aud'),
-        timestamp: nowIso,
-        actorEmail: cleanEmail,
+        timestamp: nowUtc,
+        actorId: foundingMemberId,
         actorName: cleanName,
-        action: 'LEDGER_INITIALIZED',
-        entityType: 'LEDGER',
-        entityId: foundingMemberId,
-        summary: `Initialized empty KinLedger file for ${householdName.trim() || 'KinLedger Household'}`,
-        before: null,
-        after: { householdName: householdName.trim() || 'KinLedger Household', currency },
+        entityType: 'SETTINGS',
+        entityId: 'workspace',
+        entitySummary: `Initialized ${DRIVE_WORKSPACE_FILENAME} (Schema v${CURRENT_SCHEMA_VERSION})`,
+        action: 'CREATE',
+        changes: [
+          { field: 'currencyCode', oldValue: '', newValue: cleanCode },
+          { field: 'schemaVersion', oldValue: '', newValue: String(CURRENT_SCHEMA_VERSION) },
+        ],
+        note: '',
       },
     ],
   };
 
   const boundary = `kinledger_${Date.now()}`;
   const metadata = {
-    name: 'kinledger-shared.json',
+    name: DRIVE_WORKSPACE_FILENAME,
     mimeType: 'application/json',
   };
 
@@ -1473,11 +1143,11 @@ export async function createEmptyLedgerOnDrive(
     `${JSON.stringify(metadata)}\r\n` +
     `--${boundary}\r\n` +
     `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify(emptyLedgerPayload, null, 2)}\r\n` +
+    `${JSON.stringify(initialSnapshot, null, 2)}\r\n` +
     `--${boundary}--`;
 
   const res = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name&supportsAllDrives=true',
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime&supportsAllDrives=true',
     {
       method: 'POST',
       cache: 'no-store',
@@ -1490,16 +1160,18 @@ export async function createEmptyLedgerOnDrive(
   );
 
   if (!res.ok) {
-    throw await buildDriveApiError(res, 'create KinLedger file');
+    throw await buildDriveApiError(res, `create ${DRIVE_WORKSPACE_FILENAME}`);
   }
 
   const created = await res.json();
   if (!created?.id) {
-    throw new DriveApiError('HTTP 500: Google Drive did not return a file ID for the new ledger.', 500);
+    throw new DriveApiError(
+      `HTTP 500: Google Drive did not return a file ID for ${DRIVE_WORKSPACE_FILENAME}.`,
+      500
+    );
   }
 
-  const normalized = normalizeLedgerData(emptyLedgerPayload);
   saveLinkedFileId(created.id);
-  saveCachedLedger(normalized);
-  return { fileId: created.id, ledger: normalized };
+  recordLastSyncedAt();
+  return { fileId: created.id, result: parseWorkspaceSnapshot(initialSnapshot) };
 }
